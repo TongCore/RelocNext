@@ -545,7 +545,7 @@ struct ConfigurationView: View {
                         }
                     }
                     NavigationLink {
-                        TicketFeedbackView()
+                        TicketFeedbackView(viewModel: viewModel)
                     } label: {
                         HStack(spacing: 10) {
                             Label { Text("工单反馈") } icon: {

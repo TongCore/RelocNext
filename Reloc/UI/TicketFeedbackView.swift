@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 
 struct Ticket: Codable, Identifiable {
     var id = UUID()
@@ -9,12 +11,51 @@ struct Ticket: Codable, Identifiable {
     var createdAt = Date()
 }
 
+enum TicketDeviceInfo {
+    static var modelIdentifier: String {
+        var info = utsname()
+        uname(&info)
+        let mirror = Mirror(reflecting: info.machine)
+        var chars: [UInt8] = []
+        for child in mirror.children {
+            if let v = child.value as? Int8, v != 0 {
+                chars.append(UInt8(bitPattern: v))
+            }
+        }
+        let id = String(decoding: chars, as: UTF8.self)
+        return id.isEmpty ? UIDevice.current.model : id
+    }
+
+    static var payload: [String: String] {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return [
+            "app": "\(version) (\(build))",
+            "ios": UIDevice.current.systemVersion,
+            "model": modelIdentifier,
+            "locale": Locale.current.identifier,
+        ]
+    }
+
+    static var summary: String {
+        let p = payload
+        return "App \(p["app"] ?? "") · iOS \(p["ios"] ?? "") · \(p["model"] ?? "") · \(p["locale"] ?? "")"
+    }
+}
+
 struct TicketFeedbackView: View {
+    var viewModel: RelocViewModel? = nil
     @AppStorage("tickets") private var ticketsData = Data()
+    @AppStorage("ticketSeenAuthorCount") private var seenData = Data()
     @State private var showingForm = false
+    @State private var unreadIds: Set<String> = []
 
     private var tickets: [Ticket] {
         (try? JSONDecoder().decode([Ticket].self, from: ticketsData)) ?? []
+    }
+
+    private var seenCounts: [String: Int] {
+        (try? JSONDecoder().decode([String: Int].self, from: seenData)) ?? [:]
     }
 
     var body: some View {
@@ -41,13 +82,24 @@ struct TicketFeedbackView: View {
             } else {
                 List(tickets) { ticket in
                     NavigationLink {
-                        TicketDetailView(ticket: ticket)
+                        TicketDetailView(ticket: ticket, viewModel: viewModel) { authorCount in
+                            var seen = seenCounts
+                            seen[ticket.id.uuidString] = authorCount
+                            seenData = (try? JSONEncoder().encode(seen)) ?? Data()
+                            unreadIds.remove(ticket.id.uuidString)
+                        }
                     } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(ticket.title).font(.headline)
-                            Text("\(ticket.category) · \(ticket.createdAt.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Text(ticket.detail).font(.subheadline).lineLimit(3)
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(ticket.title).font(.headline)
+                                Text("\(ticket.category) · \(ticket.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text(ticket.detail).font(.subheadline).lineLimit(3)
+                            }
+                            Spacer()
+                            if unreadIds.contains(ticket.id.uuidString) {
+                                Circle().fill(Color.red).frame(width: 10, height: 10)
+                            }
                         }
                     }
                 }
@@ -64,6 +116,7 @@ struct TicketFeedbackView: View {
                 }
             }
         }
+        .task { await refreshUnread() }
         .sheet(isPresented: $showingForm) {
             TicketFormView { ticket in
                 var all = tickets
@@ -73,11 +126,39 @@ struct TicketFeedbackView: View {
                     var req = URLRequest(url: URL(string: "https://xn--1lqq7iexp1vp.com/dy/ticket")!)
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = try? JSONEncoder().encode(ticket)
+                    req.httpBody = try? JSONSerialization.data(withJSONObject: [
+                        "id": ticket.id.uuidString,
+                        "category": ticket.category,
+                        "title": ticket.title,
+                        "detail": ticket.detail,
+                        "contact": ticket.contact,
+                        "device": TicketDeviceInfo.payload,
+                    ])
                     _ = try? await URLSession.shared.data(for: req)
                 }
             }
         }
+    }
+
+    private func refreshUnread() async {
+        struct Resp: Codable {
+            struct DataBox: Codable { var replies: [TicketReply] }
+            var data: DataBox
+        }
+        var unread: Set<String> = []
+        let seen = seenCounts
+        for ticket in tickets {
+            var comps = URLComponents(string: "https://xn--1lqq7iexp1vp.com/dy/ticket/replies")!
+            comps.queryItems = [URLQueryItem(name: "id", value: ticket.id.uuidString)]
+            guard let url = comps.url,
+                  let (data, _) = try? await URLSession.shared.data(from: url),
+                  let resp = try? JSONDecoder().decode(Resp.self, from: data) else { continue }
+            let authorCount = resp.data.replies.filter { ($0.who ?? "") != "user" }.count
+            if authorCount > (seen[ticket.id.uuidString] ?? 0) {
+                unread.insert(ticket.id.uuidString)
+            }
+        }
+        unreadIds = unread
     }
 }
 
@@ -110,7 +191,7 @@ struct TicketFormView: View {
                 Section("联系方式（可选）") {
                     TextField("QQ / Telegram / 邮箱 等，方便跟进", text: $contact)
                 }
-                Text("提交后会生成一个「工单号」，之后可以在「意见反馈」列表里继续跟进。")
+                Text("提交会自动附带设备信息：\(TicketDeviceInfo.summary)")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             .navigationTitle("提交反馈")
@@ -132,19 +213,32 @@ struct TicketFormView: View {
 }
 
 struct TicketReply: Codable, Identifiable {
-    var id: String { time + reply + (who ?? "") }
+    var id: String { time + reply + (who ?? "") + (image ?? "") }
     var reply: String
     var time: String
     var who: String?
+    var image: String?
+}
+
+struct PendingMessage: Identifiable {
+    let id = UUID()
+    var text: String
+    var imageData: Data? = nil
+    var failed = false
 }
 
 struct TicketDetailView: View {
     let ticket: Ticket
+    var viewModel: RelocViewModel? = nil
+    var onSeen: ((Int) -> Void)? = nil
     @State private var replies: [TicketReply] = []
     @State private var loaded = false
     @State private var draft = ""
-    @State private var sending = false
-    @State private var sendError: String?
+    @State private var lastReadAt = ""
+    @State private var closed = false
+    @State private var pending: [PendingMessage] = []
+    @State private var photoItem: PhotosPickerItem? = nil
+    @State private var showingPhotoPicker = false
     @FocusState private var inputFocused: Bool
 
     private func isUserSide(_ reply: TicketReply) -> Bool {
@@ -158,6 +252,10 @@ struct TicketDetailView: View {
             return true
         }
         return false
+    }
+
+    private var lastUserReplyId: String? {
+        replies.last(where: { isUserSide($0) })?.id
     }
 
     var body: some View {
@@ -176,7 +274,7 @@ struct TicketDetailView: View {
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 16)
 
-                        if replies.isEmpty {
+                        if replies.isEmpty && pending.isEmpty {
                             Text(loaded ? "还没有消息，在下方回复作者。" : "加载中…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
@@ -188,6 +286,18 @@ struct TicketDetailView: View {
                                     .id(r.id)
                                     .padding(.horizontal, 12)
                             }
+                            ForEach(pending) { p in
+                                pendingBubble(p)
+                                    .padding(.horizontal, 12)
+                            }
+                        }
+
+                        if closed {
+                            Text("工单已关闭")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
                         }
 
                         Color.clear.frame(height: 8).id("chat-bottom")
@@ -195,7 +305,7 @@ struct TicketDetailView: View {
                     .padding(.bottom, 8)
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: replies.count) { _ in
+                .onChange(of: replies.count + pending.count) { _ in
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
@@ -209,14 +319,31 @@ struct TicketDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await loadReplies() }
         .refreshable { await loadReplies() }
-        .alert("发送失败", isPresented: Binding(
-            get: { sendError != nil },
-            set: { if !$0 { sendError = nil } }
-        )) {
-            Button("好", role: .cancel) { sendError = nil }
-        } message: {
-            Text(sendError ?? "")
+        .photosPicker(isPresented: $showingPhotoPicker, selection: $photoItem, matching: .images)
+        .onChange(of: photoItem) { item in
+            guard let item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let image = UIImage(data: data),
+                   let jpeg = Self.compressedJPEG(image) {
+                    await enqueue(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), imageData: jpeg)
+                    draft = ""
+                }
+                photoItem = nil
+            }
         }
+    }
+
+    private static func compressedJPEG(_ image: UIImage) -> Data? {
+        let maxSide: CGFloat = 1600
+        let size = image.size
+        let scale = min(1, maxSide / max(size.width, size.height))
+        let target = CGSize(width: size.width * scale, height: size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return resized.jpegData(compressionQuality: 0.7)
     }
 
     private var ticketHeader: some View {
@@ -234,6 +361,9 @@ struct TicketDetailView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            Text(TicketDeviceInfo.summary)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
@@ -248,25 +378,48 @@ struct TicketDetailView: View {
             if mine { Spacer(minLength: 48) }
 
             VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
-                Text(mine ? "我" : (r.who?.isEmpty == false ? r.who! : "作者"))
+                Text(mine ? "我" : (r.who?.isEmpty == false && r.who != "user" ? r.who! : "作者"))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                Text(r.reply)
-                    .font(.body)
-                    .foregroundStyle(mine ? Color.white : Color.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(
-                        mine
-                            ? Color.accentColor
-                            : Color(.secondarySystemGroupedBackground)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                VStack(alignment: .leading, spacing: 6) {
+                    if let image = r.image, !image.isEmpty,
+                       let url = URL(string: "https://xn--1lqq7iexp1vp.com" + image) {
+                        AsyncImage(url: url) { phase in
+                            if let img = phase.image {
+                                img.resizable().scaledToFit()
+                                    .frame(maxWidth: 220)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                            } else {
+                                ProgressView().frame(width: 120, height: 80)
+                            }
+                        }
+                    }
+                    if !r.reply.isEmpty {
+                        Text(r.reply)
+                            .font(r.reply.hasPrefix("```") ? .system(.caption, design: .monospaced) : .body)
+                    }
+                }
+                .foregroundStyle(mine ? Color.white : Color.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    mine
+                        ? Color.accentColor
+                        : Color(.secondarySystemGroupedBackground)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                Text(r.time)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    Text(r.time)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    if mine && r.id == lastUserReplyId && !lastReadAt.isEmpty && r.time <= lastReadAt {
+                        Text("已读")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             if !mine { Spacer(minLength: 48) }
@@ -274,67 +427,192 @@ struct TicketDetailView: View {
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
     }
 
+    @ViewBuilder
+    private func pendingBubble(_ p: PendingMessage) -> some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Spacer(minLength: 48)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text("我")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    if let data = p.imageData, let ui = UIImage(data: data) {
+                        Image(uiImage: ui)
+                            .resizable().scaledToFit()
+                            .frame(maxWidth: 220)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    if !p.text.isEmpty {
+                        Text(p.text).font(.body)
+                    }
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(p.failed ? 0.55 : 0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                if p.failed {
+                    Button("发送失败，点此重试") {
+                        Task { await retry(p) }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                } else {
+                    Text("发送中…")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
     private var inputBar: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField("回复作者…", text: $draft, axis: .vertical)
+            Menu {
+                Button {
+                    Task { await enqueue(text: diagnosticsText(), imageData: nil) }
+                } label: {
+                    Label("附带诊断", systemImage: "stethoscope")
+                }
+                Button {
+                    Task { await enqueue(text: recentErrorsText(), imageData: nil) }
+                } label: {
+                    Label("附带最近错误", systemImage: "exclamationmark.triangle")
+                }
+                Button {
+                    showingPhotoPicker = true
+                } label: {
+                    Label("选图", systemImage: "photo")
+                }
+            } label: {
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(closed ? Color.secondary : Color.accentColor)
+            }
+            .disabled(closed)
+
+            TextField(closed ? "工单已关闭" : "回复作者…", text: $draft, axis: .vertical)
                 .lineLimit(1...5)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(Color(.secondarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .focused($inputFocused)
+                .disabled(closed)
 
             Button {
-                Task { await sendReply() }
+                let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                draft = ""
+                inputFocused = false
+                Task { await enqueue(text: text, imageData: nil) }
             } label: {
-                if sending {
-                    ProgressView()
-                        .frame(width: 36, height: 36)
-                } else {
-                    Image(systemName: "paperplane.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Color.accentColor, in: Circle())
-                }
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(closed ? Color.secondary : Color.accentColor, in: Circle())
             }
-            .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(closed || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(.bar)
     }
 
-    private func sendReply() async {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !sending else { return }
-        sending = true
-        defer { sending = false }
+    // MARK: - Diagnostics
+
+    private func sanitized(_ s: String) -> String {
+        // 脱敏坐标类数字: 31.915604 / 118.421899 -> **.******
+        return s.replacingOccurrences(
+            of: #"-?\d{1,3}\.\d{4,}"#,
+            with: "**.******",
+            options: .regularExpression
+        )
+    }
+
+    private func recentErrorLines(limit: Int) -> [String] {
+        guard let vm = viewModel else { return [] }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        return vm.events.suffix(200)
+            .filter { $0.isError }
+            .suffix(limit)
+            .map { "\(fmt.string(from: $0.timestamp)) \($0.name) \(sanitized($0.detail))" }
+    }
+
+    private func recentErrorsText() -> String {
+        let lines = recentErrorLines(limit: 15)
+        if lines.isEmpty { return "最近错误：无" }
+        return "最近错误：\n```\n" + lines.joined(separator: "\n") + "\n```"
+    }
+
+    private func diagnosticsText() -> String {
+        var lines: [String] = ["诊断信息", TicketDeviceInfo.summary]
+        if let vm = viewModel {
+            lines.append("定位运行：\(vm.snapshot.isRunning ? "是" : "否") · 已确认：\(vm.isAccessoryLocationConfirmed ? "是" : "否") · 已认证：\(vm.snapshot.authenticated ? "是" : "否")")
+            lines.append("MFi 凭证：导入 \(vm.hasImportedMFiCredentials ? "有" : "无") · 包内 \(vm.hasBundledMFiCredentials ? "有" : "无")")
+            if let err = vm.snapshot.lastError, !err.isEmpty {
+                lines.append("最后错误：\(sanitized(err))")
+            }
+        }
+        let errors = recentErrorLines(limit: 10)
+        if !errors.isEmpty {
+            lines.append("最近错误：\n```\n" + errors.joined(separator: "\n") + "\n```")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Sending
+
+    private func enqueue(text: String, imageData: Data?) async {
+        guard !closed, !text.isEmpty || imageData != nil else { return }
+        let msg = PendingMessage(text: text, imageData: imageData)
+        pending.append(msg)
+        await attempt(msg)
+    }
+
+    private func retry(_ msg: PendingMessage) async {
+        if let idx = pending.firstIndex(where: { $0.id == msg.id }) {
+            pending[idx].failed = false
+        }
+        await attempt(msg)
+    }
+
+    private func attempt(_ msg: PendingMessage) async {
         do {
+            var payload: [String: Any] = [
+                "id": ticket.id.uuidString,
+                "reply": msg.text,
+            ]
+            if let data = msg.imageData {
+                payload["image_base64"] = data.base64EncodedString()
+            }
             var req = URLRequest(url: URL(string: "https://xn--1lqq7iexp1vp.com/dy/ticket/user-reply")!)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: [
-                "id": ticket.id.uuidString,
-                "reply": text,
-            ])
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (_, response) = try await URLSession.shared.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(code) else {
-                sendError = "服务器返回 \(code)"
-                return
+                throw NSError(domain: "ticket", code: code)
             }
-            draft = ""
-            inputFocused = false
+            pending.removeAll { $0.id == msg.id }
             await loadReplies()
         } catch {
-            sendError = error.localizedDescription
+            if let idx = pending.firstIndex(where: { $0.id == msg.id }) {
+                pending[idx].failed = true
+            }
         }
     }
 
     private func loadReplies() async {
         struct Resp: Codable {
-            struct DataBox: Codable { var replies: [TicketReply] }
+            struct DataBox: Codable {
+                var replies: [TicketReply]
+                var last_read_at: String?
+                var closed: Bool?
+            }
             var data: DataBox
         }
         var comps = URLComponents(string: "https://xn--1lqq7iexp1vp.com/dy/ticket/replies")!
@@ -343,9 +621,10 @@ struct TicketDetailView: View {
            let (data, _) = try? await URLSession.shared.data(from: url),
            let resp = try? JSONDecoder().decode(Resp.self, from: data) {
             replies = resp.data.replies
+            lastReadAt = resp.data.last_read_at ?? ""
+            closed = resp.data.closed ?? false
+            onSeen?(replies.filter { ($0.who ?? "") != "user" }.count)
         }
         loaded = true
     }
 }
-
-// retry 2135
