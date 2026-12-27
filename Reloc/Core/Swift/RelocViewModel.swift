@@ -2966,10 +2966,12 @@ public final class RelocViewModel: ObservableObject {
     private func updateInjectionPhase() {
         guard snapshot.isRunning else {
             injectionPhase = .idle
+            LiveActivityManager.shared.end()
             return
         }
         if isAccessoryLocationConfirmed {
             injectionPhase = .activeConfirmed
+            LiveActivityManager.shared.start(placeName: selectedPlaceName)
         } else if !snapshot.activeSentences.isEmpty || snapshot.packetsAcknowledged > 0 {
             injectionPhase = .injectingPendingLock
         } else if snapshot.authenticated {
