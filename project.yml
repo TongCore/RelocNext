@@ -10,14 +10,14 @@ options:
     - ko
     - ar
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "18.0"
   xcodeVersion: "15.0"
   generateEmptyDirectories: false
 
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1,2"
     CLANG_ENABLE_MODULES: YES
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -30,6 +30,7 @@ targets:
     sources:
       - path: Reloc/Core
       - path: Reloc/UI
+      - path: Reloc/Engines
       - path: Reloc/Resources
         excludes:
           - "MFi"
@@ -43,7 +44,7 @@ targets:
       path: Reloc/Info.plist
       properties:
         CFBundleDisplayName: Reloc
-        CFBundleShortVersionString: "1.3.7"
+        CFBundleShortVersionString: "1.4.0"
         CFBundleVersion: "22"
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: false
@@ -100,8 +101,11 @@ targets:
         INFOPLIST_FILE: Reloc/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: Reloc/Reloc.entitlements
     dependencies:
       - target: RelocWidget
+        embed: true
+      - target: RelocTunnel
         embed: true
       - sdk: Security.framework
       - sdk: MapKit.framework
@@ -109,11 +113,12 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework
       - sdk: AppIntents.framework
+      - sdk: NetworkExtension.framework
 
   RelocWidget:
     type: app-extension
     platform: iOS
-    deploymentTarget: "16.1"
+    deploymentTarget: "18.0"
     sources:
       - path: RelocWidget
       - path: Reloc/Core/Swift/LocationActivityAttributes.swift
@@ -126,6 +131,38 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.relocnext.ios.widget
-        IPHONEOS_DEPLOYMENT_TARGET: "16.1"
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
         CODE_SIGN_STYLE: Automatic
         SKIP_INSTALL: true
+
+  RelocTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: RelocTunnel
+        excludes:
+          - Info.plist
+          - Tunnel.entitlements
+    info:
+      path: RelocTunnel/Info.plist
+      properties:
+        CFBundleDisplayName: Reloc 隧道
+        CFBundleShortVersionString: "1.4.0"
+        CFBundleVersion: "22"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.relocnext.ios.CatLocTunnel
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: RelocTunnel/Tunnel.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_OBJC_BRIDGING_HEADER: WLocMitm/WlocMitm-Bridging-Header.h
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/WLocMitm/include"
+        OTHER_LDFLAGS[sdk=iphoneos*]: "$(inherited) $(PROJECT_DIR)/WLocMitm/libwloc_mitm.a"
+        SKIP_INSTALL: true
+    dependencies:
+      - sdk: NetworkExtension.framework
