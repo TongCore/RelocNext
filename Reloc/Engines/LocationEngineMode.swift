@@ -35,6 +35,8 @@ final class EngineModeCoordinator: ObservableObject {
     static let shared = EngineModeCoordinator()
 
     @AppStorage(LocationEngineMode.storageKey) var mode: LocationEngineMode = .accessory
+    /// 自定义配速（秒/公里），0 = 使用速度档预设。
+    @AppStorage("relocnext.customPaceSecondsPerKm") var customPaceSecondsPerKm: Double = 0
     let mitm = MitmSessionCoordinator.shared
     let virtual = SpoofSession.shared
     let pairing = PairingStore()
@@ -42,8 +44,12 @@ final class EngineModeCoordinator: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
 
     private init() {
-        for publisher in [mitm.objectWillChange, mitm.tunnel.objectWillChange, virtual.objectWillChange, pairing.objectWillChange, tunnel.objectWillChange] {
+        for publisher in [mitm.objectWillChange, mitm.tunnel.objectWillChange, virtual.objectWillChange, pairing.objectWillChange, tunnel.objectWillChange, RelocViewModel.shared.objectWillChange] {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        }
+        // 恢复上次保存的自定义配速到虚拟引擎（外设速度已由 RelocViewModel 持久化）。
+        if customPaceSecondsPerKm > 0 {
+            virtual.customSpeedMps = 1000.0 / customPaceSecondsPerKm
         }
     }
 
@@ -151,9 +157,14 @@ extension EngineModeCoordinator {
     var speedPreset: RouteTransportPreset { RelocViewModel.shared.routePreset }
 
     /// 速度档一处选、三处生效：外设路线 preset+摇杆速度、虚拟 travelMode（摇杆/路线实时读）。
+    /// 选预设即清除自定义配速。
     func setSpeedPreset(_ preset: RouteTransportPreset) {
+        customPaceSecondsPerKm = 0
+        virtual.customSpeedMps = nil
         let vm = RelocViewModel.shared
         vm.routePreset = preset
+        // 同档重选时 routePreset 的 didSet 不重置速度，这里显式写回预设速度。
+        vm.routeSpeedMps = preset.defaultSpeedMps
         vm.joystickSpeedMps = preset.defaultSpeedMps
         switch preset {
         case .walking: virtual.travelMode = .walk
@@ -161,6 +172,55 @@ extension EngineModeCoordinator {
         case .cycling: virtual.travelMode = .cycle
         case .driving: virtual.travelMode = .drive
         }
+        objectWillChange.send()
+    }
+
+    /// 当前生效配速（秒/公里）：自定义优先，否则按外设路线实际速度换算。
+    var effectivePaceSecondsPerKm: Int {
+        if customPaceSecondsPerKm > 0 { return Int(customPaceSecondsPerKm.rounded()) }
+        let mps = RelocViewModel.shared.routeSpeedMps
+        guard mps >= 0.25 else { return Int((1000.0 / speedPreset.defaultSpeedMps).rounded()) }
+        return Int((1000.0 / mps).rounded())
+    }
+
+    /// 配速文案，如「11:54 分/公里」。
+    var paceLabel: String {
+        let total = effectivePaceSecondsPerKm
+        return String(format: "%d:%02d 分/公里", total / 60, total % 60)
+    }
+
+    /// 保存自定义配速并立即生效：外设路线+摇杆、虚拟摇杆/路线（实时读）。
+    func applyCustomPace(secondsPerKm: Int) {
+        // 30 秒/公里（33.3 m/s）到 55:33/公里（0.3 m/s），与速度持久化下限对齐。
+        let clamped = min(max(secondsPerKm, 30), 3333)
+        customPaceSecondsPerKm = Double(clamped)
+        let speedMps = 1000.0 / Double(clamped)
+        let vm = RelocViewModel.shared
+        vm.routeSpeedMps = speedMps
+        vm.joystickSpeedMps = speedMps
+        virtual.customSpeedMps = speedMps
+        objectWillChange.send()
+    }
+
+    /// 回到当前速度档的预设配速。
+    func usePresetPace() {
+        setSpeedPreset(speedPreset)
+    }
+
+    /// 解析「分:秒」（兼容全角冒号与 11'54" 写法），非法返回 nil。
+    static func parsePace(_ text: String) -> Int? {
+        let normalized = text
+            .replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: "'", with: ":")
+            .replacingOccurrences(of: "\"", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = normalized.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let minutes = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+              let seconds = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+              minutes >= 0, seconds >= 0 else { return nil }
+        let total = minutes * 60 + seconds
+        return total > 0 ? total : nil
     }
 
     /// 三引擎事件合并，最新在前。
@@ -197,24 +257,63 @@ struct EngineStatusBadges: View {
 
 struct SpeedModePicker: View {
     @ObservedObject var coordinator: EngineModeCoordinator
+    @State private var showPaceAlert = false
+    @State private var paceText = ""
 
     var body: some View {
-        HStack(spacing: 6) {
-            ForEach(RouteTransportPreset.allCases) { preset in
-                let selected = coordinator.speedPreset == preset
-                Button {
-                    RelocTheme.hapticLight()
-                    coordinator.setSpeedPreset(preset)
-                } label: {
-                    Image(systemName: preset.systemImage)
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                        .background(selected ? RelocTheme.accent : Color.secondary.opacity(0.12), in: Capsule())
-                        .foregroundStyle(selected ? .white : .primary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(RouteTransportPreset.allCases) { preset in
+                    let selected = coordinator.speedPreset == preset
+                    Button {
+                        RelocTheme.hapticLight()
+                        coordinator.setSpeedPreset(preset)
+                    } label: {
+                        Image(systemName: preset.systemImage)
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(selected ? RelocTheme.accent : Color.secondary.opacity(0.12), in: Capsule())
+                            .foregroundStyle(selected ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(preset.title)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(preset.title)
             }
+
+            // 配速行：点开自定义配速弹窗（分:秒）。
+            Button {
+                RelocTheme.hapticLight()
+                let total = coordinator.effectivePaceSecondsPerKm
+                paceText = String(format: "%d:%02d", total / 60, total % 60)
+                showPaceAlert = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "gauge.with.dots.needle.33percent")
+                    Text(coordinator.paceLabel)
+                        .monospacedDigit()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(RelocTheme.accent)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("自定义配速，当前\(coordinator.paceLabel)")
+        }
+        .alert("自定义配速", isPresented: $showPaceAlert) {
+            TextField("分:秒", text: $paceText)
+                .keyboardType(.numbersAndPunctuation)
+                .autocorrectionDisabled()
+            Button("使用预设") {
+                coordinator.usePresetPace()
+            }
+            Button("保存") {
+                if let seconds = EngineModeCoordinator.parsePace(paceText) {
+                    coordinator.applyCustomPace(secondsPerKm: seconds)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("输入每公里用时，格式为分:秒。")
         }
     }
 }
