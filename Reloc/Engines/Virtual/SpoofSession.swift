@@ -232,7 +232,7 @@ final class SpoofSession: ObservableObject {
         healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let sim = self.simulated else { return }
-                if status.isDropped || (!LocationEngine.isSessionActive && self.isSpoofing) {
+                if self.status.isDropped || (!LocationEngine.isSessionActive && self.isSpoofing) {
                     self.status = .reconnecting
                     self.apply(sim, pairing: pairing)
                 }
