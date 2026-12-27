@@ -43,8 +43,8 @@ targets:
       path: Reloc/Info.plist
       properties:
         CFBundleDisplayName: Reloc
-        CFBundleShortVersionString: "1.3.4"
-        CFBundleVersion: "19"
+        CFBundleShortVersionString: "1.3.5"
+        CFBundleVersion: "20"
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: false
         UIFileSharingEnabled: false
