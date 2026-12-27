@@ -17,6 +17,9 @@ struct ConfigurationView: View {
     @State private var showRunningLoopSheet = false
     @AppStorage("reloc.startupNoticeConfirmedV1") private var startupNoticeConfirmed = false
     @State private var copiedCoordinate = false
+    @State private var showPairingPicker = false
+    @State private var pairingMessage: String?
+    @State private var tunnelAddress = ""
 
     var body: some View {
         NavigationStack {
@@ -503,6 +506,61 @@ struct ConfigurationView: View {
                 }
 
                 Section {
+                    Picker("隧道来源", selection: Binding(get: { engine.tunnel.kind }, set: engine.tunnel.setKind)) {
+                        ForEach(TunnelKind.allCases) { kind in Text(kind.title).tag(kind) }
+                    }
+                    HStack(spacing: 10) {
+                        Label { Text("隧道状态") } icon: { SettingsIconBadge(systemName: "network", color: RelocTheme.accent) }
+                        Spacer()
+                        Text(engine.tunnel.title).foregroundStyle(.secondary)
+                    }
+                    TextField("回环 IPv4 地址", text: $tunnelAddress)
+                        .keyboardType(.decimalPad).autocorrectionDisabled()
+                        .disabled(!engine.tunnel.canEditAddress)
+                    if tunnelAddress != engine.tunnel.address {
+                        Button("保存回环地址") {
+                            if engine.tunnel.saveAddress(tunnelAddress) { tunnelAddress = engine.tunnel.address }
+                            pairingMessage = engine.tunnel.message
+                        }
+                    }
+                    if engine.tunnel.kind == .builtIn {
+                        Button {
+                            Task { await engine.tunnel.toggle() }
+                        } label: {
+                            Label([.invalid, .disconnected].contains(engine.tunnel.internalStatus) ? "连接内置隧道" : "断开内置隧道",
+                                  systemImage: "lock.shield")
+                        }
+                        .disabled(engine.tunnel.isBusy)
+                    }
+                    HStack(spacing: 10) {
+                        Label { Text("配对文件") } icon: { SettingsIconBadge(systemName: "key.fill", color: .orange) }
+                        Spacer()
+                        Text(engine.pairing.hasPairingFile ? "已保存" : "尚未导入").foregroundStyle(.secondary)
+                    }
+                    Button { showPairingPicker = true } label: {
+                        Label("导入配对文件", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        importPairing { try engine.pairing.readPairingFromClipboard() }
+                    } label: {
+                        Label("从剪贴板导入", systemImage: "document.on.clipboard")
+                    }
+                    if engine.pairing.hasPairingFile {
+                        Button("移除配对文件", role: .destructive) {
+                            do { try engine.pairing.removePairing(); pairingMessage = "配对文件已移除。" }
+                            catch { pairingMessage = error.localizedDescription }
+                        }
+                    }
+                    if let pairingMessage {
+                        Text(pairingMessage).font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("虚拟定位")
+                } footer: {
+                    Text("虚拟模式经本机隧道注入系统定位。iOS 18–26 需先用电脑导出配对文件再导入；无配对文件时无法启动。内置隧道与 MITM 共用同一隧道扩展，不能同时运行。")
+                }
+
+                Section {
                     Button {
                         showRunningLoopSheet = true
                     } label: {
@@ -731,6 +789,21 @@ struct ConfigurationView: View {
             .sheet(isPresented: $showRunningLoopSheet) {
                 WlocRunningLoopSheet(viewModel: viewModel)
             }
+            .sheet(isPresented: $showPairingPicker) {
+                PairingDocumentPicker(
+                    onPick: { url in
+                        showPairingPicker = false
+                        importPairing { try engine.pairing.readPairingFile(url) }
+                    },
+                    onCancel: { showPairingPicker = false }
+                )
+                .ignoresSafeArea()
+            }
+            .onAppear {
+                tunnelAddress = engine.tunnel.address
+                engine.pairing.refresh()
+                Task { await engine.tunnel.loadStatus() }
+            }
             .confirmationDialog(
                 L10n.tr("settings.mfi.remove.confirm.title"),
                 isPresented: $showRemoveMFiConfirmation,
@@ -779,6 +852,18 @@ struct ConfigurationView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func importPairing(_ load: () throws -> Data) {
+        do {
+            let data = try load()
+            guard !data.isEmpty else { throw VirtualPairingImportError.emptyClipboard }
+            try engine.pairing.installRemotePairing(data)
+            pairingMessage = "配对文件已导入。"
+            RelocTheme.hapticSuccess()
+        } catch {
+            pairingMessage = "导入失败：\(error.localizedDescription)"
         }
     }
 

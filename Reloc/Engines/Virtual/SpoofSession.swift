@@ -1,0 +1,270 @@
+import CoreLocation
+import Foundation
+import MapKit
+import NetworkExtension
+import UIKit
+import UserNotifications
+
+/// 虚拟模式（step3）：CatLoc SpoofSession 核心，收藏/路线/备份用 Reloc 自有实现，不重复搬。
+enum TravelMode: String, CaseIterable, Codable, Identifiable {
+    case walk, run, cycle, drive
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .walk: return "步行"
+        case .run: return "跑步"
+        case .cycle: return "骑行"
+        case .drive: return "驾车"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .walk: return "figure.walk"
+        case .run: return "figure.run"
+        case .cycle: return "bicycle"
+        case .drive: return "car.fill"
+        }
+    }
+    var baseSpeed: CLLocationSpeed {
+        switch self {
+        case .walk: return 1.4
+        case .run: return 3.3
+        case .cycle: return 6.5
+        case .drive: return 13.4
+        }
+    }
+}
+
+enum SpoofStatus: Equatable {
+    case idle, connecting, active, reconnecting, dropped(String)
+    var label: String {
+        switch self {
+        case .idle: return "待开始"
+        case .connecting: return "正在连接"
+        case .active: return "虚拟定位运行中"
+        case .reconnecting: return "正在重连"
+        case .dropped: return "连接中断"
+        }
+    }
+    var isDropped: Bool { if case .dropped = self { return true }; return false }
+}
+
+@MainActor
+final class SpoofSession: ObservableObject {
+    static let shared = SpoofSession()
+    @Published var status: SpoofStatus = .idle
+    @Published var pin: CLLocationCoordinate2D?
+    @Published var simulated: CLLocationCoordinate2D?
+    @Published var travelMode: TravelMode = .walk
+    @Published var lastError: String?
+    @Published var isBusy = false
+    @Published var joystickActive = false
+
+    private var resendTimer: Timer?
+    private var healthTimer: Timer?
+    private var joystickTimer: Timer?
+    private var routeTask: Task<Void, Never>?
+    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    private var joystickVector: CGVector = .zero
+
+    var isSpoofing: Bool { status == .active || status == .reconnecting }
+    var hasActiveWork: Bool { isBusy || isSpoofing || simulated != nil || joystickActive || routeTask != nil }
+    var statusLabel: String { lastError ?? status.label }
+
+    func teleport(to coordinate: CLLocationCoordinate2D?, pairing: PairingStore, tunnel: TunnelController) {
+        guard requireSetup(pairing: pairing, tunnel: tunnel) else { return }
+        guard let coordinate else { lastError = "请先在地图选点或输入坐标。"; return }
+        pin = coordinate
+        apply(coordinate, pairing: pairing)
+    }
+
+    @discardableResult
+    func stop() -> Bool {
+        routeTask?.cancel(); routeTask = nil
+        stopJoystick(); stopResend(); stopHealth()
+        isBusy = true
+        let result: Result<Void, LocationEngineError> = LocationEngine.isSessionActive ? LocationEngine.clear() : .success(())
+        isBusy = false
+        simulated = nil
+        endBackground()
+        switch result {
+        case .success:
+            status = .idle
+            return true
+        case .failure(let error):
+            lastError = error.localizedDescription
+            status = .dropped(error.localizedDescription)
+            postDropNotification(error.localizedDescription)
+            return false
+        }
+    }
+
+    func startJoystick(pairing: PairingStore, tunnel: TunnelController) {
+        guard requireSetup(pairing: pairing, tunnel: tunnel) else { return }
+        guard let start = simulated ?? pin else {
+            lastError = "请先在地图选点或开始定位，再启用摇杆。"
+            return
+        }
+        if simulated == nil {
+            apply(start, pairing: pairing)
+            guard simulated != nil else { return }
+        }
+        joystickActive = true
+        joystickTimer?.invalidate()
+        joystickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickJoystick(pairing: pairing) }
+        }
+    }
+
+    func updateJoystick(vector: CGVector) { joystickVector = vector }
+
+    func stopJoystick() {
+        joystickActive = false
+        joystickVector = .zero
+        joystickTimer?.invalidate(); joystickTimer = nil
+    }
+
+    func followRoute(_ coordinates: [CLLocationCoordinate2D], pairing: PairingStore, tunnel: TunnelController) {
+        guard requireSetup(pairing: pairing, tunnel: tunnel), coordinates.count >= 2 else { return }
+        routeTask?.cancel()
+        stopJoystick()
+        let mode = travelMode
+        routeTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { self.routeTask = nil } }
+            var previous = coordinates[0]
+            self.apply(previous, pairing: pairing)
+            guard self.simulated != nil else { return }
+            for next in coordinates.dropFirst() {
+                if Task.isCancelled { break }
+                let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
+                    .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
+                let speed = max(0.8, mode.baseSpeed * Double.random(in: 0.88...1.12))
+                let stepMeters: CLLocationDistance = min(12, max(4, speed * 0.5))
+                let steps = max(1, Int(ceil(distance / stepMeters)))
+                for i in 1...steps {
+                    if Task.isCancelled { break }
+                    let t = Double(i) / Double(steps)
+                    let coord = CLLocationCoordinate2D(
+                        latitude: previous.latitude + (next.latitude - previous.latitude) * t,
+                        longitude: previous.longitude + (next.longitude - previous.longitude) * t)
+                    try? await Task.sleep(nanoseconds: UInt64(stepMeters / speed * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self.apply(coord, pairing: pairing)
+                }
+                previous = next
+            }
+        }
+    }
+
+    private func requireSetup(pairing: PairingStore, tunnel: TunnelController) -> Bool {
+        tunnel.refreshStatus()
+        guard tunnel.isConnected else {
+            if tunnel.kind == .external {
+                lastError = "请在外置隧道工具中连接本机回环，并确认设置中的回环地址与外置隧道一致。"
+            } else if tunnel.isBusy || ![NEVPNStatus.invalid, .disconnected].contains(tunnel.internalStatus) {
+                lastError = "内置隧道正在切换连接状态，请稍后再试。"
+            } else {
+                lastError = "请在设置中点击「连接内置隧道」。"
+            }
+            return false
+        }
+        guard pairing.hasPairingFile else {
+            lastError = "请在设置中导入配对文件。iOS 18–26 的配对文件需通过电脑端获取。"
+            return false
+        }
+        return true
+    }
+
+    private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore) {
+        if status == .idle || status.isDropped { status = .connecting }
+        isBusy = true
+        let result = LocationEngine.set(
+            latitude: coordinate.latitude, longitude: coordinate.longitude,
+            pairingPath: pairing.pairingPath, deviceIP: TunnelConfig.targetIP)
+        isBusy = false
+        switch result {
+        case .success:
+            simulated = coordinate
+            pin = coordinate
+            status = .active
+            lastError = nil
+            beginBackground()
+            startResend(pairing: pairing)
+            startHealth(pairing: pairing)
+        case .failure(let error):
+            lastError = error.localizedDescription
+            if simulated != nil {
+                status = .dropped(error.localizedDescription)
+                postDropNotification(error.localizedDescription)
+            } else {
+                status = .idle
+            }
+        }
+    }
+
+    private func tickJoystick(pairing: PairingStore) {
+        guard joystickActive, let current = simulated else { return }
+        let magnitude = hypot(joystickVector.dx, joystickVector.dy)
+        guard magnitude > 0.08 else { return }
+        let speed = travelMode.baseSpeed * min(1.0, magnitude) * Double.random(in: 0.9...1.1)
+        let meters = speed * 0.25
+        let next = offset(coordinate: current,
+                          eastMeters: joystickVector.dx / magnitude * meters,
+                          northMeters: -joystickVector.dy / magnitude * meters)
+        apply(next, pairing: pairing)
+    }
+
+    private func startResend(pairing: PairingStore) {
+        resendTimer?.invalidate()
+        resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let sim = self.simulated else { return }
+                _ = LocationEngine.set(latitude: sim.latitude, longitude: sim.longitude,
+                                       pairingPath: pairing.pairingPath, deviceIP: TunnelConfig.targetIP)
+            }
+        }
+    }
+    private func stopResend() { resendTimer?.invalidate(); resendTimer = nil }
+
+    private func startHealth(pairing: PairingStore) {
+        healthTimer?.invalidate()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let sim = self.simulated else { return }
+                if status.isDropped || (!LocationEngine.isSessionActive && self.isSpoofing) {
+                    self.status = .reconnecting
+                    self.apply(sim, pairing: pairing)
+                }
+            }
+        }
+    }
+    private func stopHealth() { healthTimer?.invalidate(); healthTimer = nil }
+
+    private func beginBackground() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endBackground() }
+    }
+    private func endBackground() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    private func postDropNotification(_ message: String) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        let content = UNMutableNotificationContent()
+        content.title = "RelocNext 虚拟定位中断"
+        content.body = message
+        content.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+
+    private func offset(coordinate: CLLocationCoordinate2D, eastMeters: Double, northMeters: Double) -> CLLocationCoordinate2D {
+        let earth = 6378137.0
+        return CLLocationCoordinate2D(
+            latitude: coordinate.latitude + northMeters / earth * (180 / .pi),
+            longitude: coordinate.longitude + eastMeters / (earth * cos(coordinate.latitude * .pi / 180)) * (180 / .pi))
+    }
+}

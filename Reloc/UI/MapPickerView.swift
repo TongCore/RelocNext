@@ -1190,6 +1190,17 @@ struct MapPickerView: View {
                 }
                 .padding(10)
                 .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if engine.mode == .virtual && (engine.virtual.hasActiveWork || engine.virtual.lastError != nil) {
+                HStack(spacing: 8) {
+                    Image(systemName: engine.virtual.isSpoofing ? "checkmark.circle.fill" : "location.fill")
+                        .foregroundStyle(engine.virtual.isSpoofing ? RelocTheme.emerald : RelocTheme.accent)
+                    Text(engine.virtual.statusLabel)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(10)
+                .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if viewModel.snapshot.isRunning {
                 liveTriggerStatusBanner
             } else if viewModel.isRestoringRealLocation {
@@ -1214,7 +1225,7 @@ struct MapPickerView: View {
             }
 
             HStack(spacing: 10) {
-                if viewModel.snapshot.isRunning || engine.mitm.hasActiveWork {
+                if viewModel.snapshot.isRunning || engine.mitm.hasActiveWork || engine.virtual.hasActiveWork {
                     if viewModel.pendingLocation != nil {
                         RelocPrimaryButton(
                             title: L10n.tr("map.button.update_location"),
@@ -1395,6 +1406,17 @@ struct MapPickerView: View {
                 }
                 .padding(10)
                 .background(RelocTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if engine.mode == .virtual && (engine.virtual.hasActiveWork || engine.virtual.lastError != nil) {
+                HStack(spacing: 8) {
+                    Image(systemName: engine.virtual.isSpoofing ? "checkmark.circle.fill" : "location.fill")
+                        .foregroundStyle(engine.virtual.isSpoofing ? RelocTheme.emerald : RelocTheme.accent)
+                    Text(engine.virtual.statusLabel)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(10)
+                .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if viewModel.snapshot.isRunning {
                 liveTriggerStatusBanner
             } else if viewModel.isRestoringRealLocation {
@@ -1895,6 +1917,17 @@ struct MapPickerView: View {
                 }
                 .padding(10)
                 .background(RelocTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if engine.mode == .virtual && (engine.virtual.hasActiveWork || engine.virtual.lastError != nil) {
+                HStack(spacing: 8) {
+                    Image(systemName: engine.virtual.isSpoofing ? "checkmark.circle.fill" : "location.fill")
+                        .foregroundStyle(engine.virtual.isSpoofing ? RelocTheme.emerald : RelocTheme.accent)
+                    Text(engine.virtual.statusLabel)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(10)
+                .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if viewModel.snapshot.isRunning {
                 liveTriggerStatusBanner
             } else if viewModel.isRestoringRealLocation {

@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import Foundation
 import UIKit
@@ -34,6 +35,8 @@ final class MitmSessionCoordinator: ObservableObject {
     private var restoreWatchdogTask: Task<Void, Never>?
     private var monitorPulseTask: Task<Void, Never>?
     private var restoreNoticeTask: Task<Void, Never>?
+    private var refreshAuthObserver: AnyCancellable?
+    private var refreshCountdownTask: Task<Void, Never>?
 
     var hasActiveWork: Bool {
         isActive || phase == .openingTunnel || phase == .stopping || restoringRealLocation
@@ -111,6 +114,9 @@ final class MitmSessionCoordinator: ObservableObject {
     }
 
     func stop() {
+        refreshCountdownTask?.cancel()
+        refreshAuthObserver?.cancel()
+        refreshAuthObserver = nil
         if isActive || phase == .openingTunnel {
             phase = .stopping
             stopMonitoring()
@@ -149,9 +155,49 @@ final class MitmSessionCoordinator: ObservableObject {
     private enum RefreshMode { case lock, restore }
 
     private func startAutoRefresh(mode: RefreshMode) {
-        let until = Date().addingTimeInterval(mode == .lock ? 40 : 25)
-        PairingPiPPresenter.locationRefresh.startSession(deadline: until)
-        PairingPiPPresenter.locationRefresh.toggleLocationRefresh(monitor: monitor)
+        // MITM needs no pairing/Bonjour: reuse Reloc's own PiP refresh guide
+        // (RelocNext branding, same 7s countdown as peripheral mode).
+        refreshCountdownTask?.cancel()
+        refreshAuthObserver?.cancel()
+        LocationRefreshPresenter.shared.startLocationRefreshGuide(countdownSeconds: 7, isDistant: false)
+        refreshAuthObserver = monitor.$authorizationStatus.removeDuplicates().dropFirst().sink { [weak self] status in
+            Task { @MainActor in
+                guard let self, self.refreshAuthObserver != nil else { return }
+                switch status {
+                case .denied, .restricted:
+                    self.refreshCountdownTask?.cancel()
+                    self.refreshCountdownTask = Task { @MainActor [weak self] in
+                        for remaining in stride(from: 7, through: 0, by: -1) {
+                            guard let self, !Task.isCancelled else { return }
+                            LocationRefreshPresenter.shared.updateLocationRefresh(
+                                step: 2,
+                                headline: L10n.tr("pip.step2.headline"),
+                                subtitle: L10n.tr("pip.step2.subtitle"),
+                                countdown: remaining
+                            )
+                            if remaining > 0 { try? await Task.sleep(for: .seconds(1)) }
+                        }
+                        guard let self, !Task.isCancelled else { return }
+                        LocationRefreshPresenter.shared.updateLocationRefresh(
+                            step: 3,
+                            headline: L10n.tr("pip.step3.enable.headline"),
+                            subtitle: mode == .lock ? "打开后返回 RelocNext 查看 MITM 定位" : L10n.tr("pip.step3.restore.subtitle")
+                        )
+                    }
+                case .authorizedAlways, .authorizedWhenInUse:
+                    self.refreshCountdownTask?.cancel()
+                    self.refreshAuthObserver?.cancel()
+                    self.refreshAuthObserver = nil
+                    LocationRefreshPresenter.shared.finishLocationRefresh(
+                        succeeded: true,
+                        message: mode == .lock ? "MITM 定位刷新完成，可返回地图验证" : L10n.tr("pip.finish.restored.message"),
+                        headline: mode == .lock ? "定位服务已刷新" : L10n.tr("pip.finish.restored.headline")
+                    )
+                default:
+                    break
+                }
+            }
+        }
         monitorPulseTask?.cancel()
         monitorPulseTask = Task { @MainActor [weak self] in
             guard let self else { return }
