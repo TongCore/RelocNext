@@ -195,7 +195,7 @@ struct TicketDetailView: View {
                     .padding(.bottom, 8)
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .relocOnChange(of: replies.count) { _ in
+                .onChange(of: replies.count) { _ in
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
@@ -347,3 +347,5 @@ struct TicketDetailView: View {
         loaded = true
     }
 }
+
+// retry 2135
