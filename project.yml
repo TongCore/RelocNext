@@ -44,7 +44,7 @@ targets:
       path: Reloc/Info.plist
       properties:
         CFBundleDisplayName: Reloc
-        CFBundleShortVersionString: "1.4.1"
+        CFBundleShortVersionString: "2.1"
         CFBundleVersion: "23"
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: false
@@ -163,7 +163,7 @@ targets:
       path: RelocTunnel/Info.plist
       properties:
         CFBundleDisplayName: Reloc 隧道
-        CFBundleShortVersionString: "1.4.1"
+        CFBundleShortVersionString: "2.1"
         CFBundleVersion: "23"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
