@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import Network
 import UIKit
 
 struct Ticket: Codable, Identifiable {
@@ -26,20 +27,49 @@ enum TicketDeviceInfo {
         return id.isEmpty ? UIDevice.current.model : id
     }
 
+    private static var cachedNetwork = "未知"
+    private static let monitor: NWPathMonitor = {
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { path in
+            if path.status != .satisfied {
+                cachedNetwork = "无网络"
+            } else if path.usesInterfaceType(.wifi) {
+                cachedNetwork = "WiFi"
+            } else if path.usesInterfaceType(.cellular) {
+                cachedNetwork = "蜂窝"
+            } else {
+                cachedNetwork = "其他"
+            }
+        }
+        m.start(queue: DispatchQueue(label: "ticket.network"))
+        return m
+    }()
+
     static var payload: [String: String] {
+        _ = monitor
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let level = UIDevice.current.batteryLevel
+        let battery = level >= 0 ? "\(Int(level * 100))%" : "未知"
+        let screen = UIScreen.main
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return [
             "app": "\(version) (\(build))",
             "ios": UIDevice.current.systemVersion,
+            "system": UIDevice.current.systemName,
             "model": modelIdentifier,
             "locale": Locale.current.identifier,
+            "battery": battery,
+            "lowPower": ProcessInfo.processInfo.isLowPowerModeEnabled ? "是" : "否",
+            "network": cachedNetwork,
+            "screen": "\(Int(screen.bounds.width))x\(Int(screen.bounds.height)) @\(Int(screen.scale))x",
+            "timezone": TimeZone.current.identifier,
         ]
     }
 
     static var summary: String {
         let p = payload
-        return "App \(p["app"] ?? "") · iOS \(p["ios"] ?? "") · \(p["model"] ?? "") · \(p["locale"] ?? "")"
+        return "App \(p["app"] ?? "") · \(p["system"] ?? "iOS") \(p["ios"] ?? "") · \(p["model"] ?? "") · 电量 \(p["battery"] ?? "") · \(p["network"] ?? "") · \(p["screen"] ?? "") · \(p["timezone"] ?? "")"
     }
 }
 
