@@ -152,6 +152,17 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         manager.requestLocation()
     }
 
+    public func setBackgroundUpdates(_ enabled: Bool) {
+        manager.allowsBackgroundLocationUpdates = enabled
+    }
+
+    public func freshSample(at now: Date = .now, since earliest: Date = .distantPast) -> LiveLocationTelemetry? {
+        guard authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse,
+              let latest, latest.timestamp >= earliest,
+              now.timeIntervalSince(latest.timestamp) <= 15 else { return nil }
+        return latest
+    }
+
     public func stop() {
         pendingOneShot = false
         if ownManagerRunning {
