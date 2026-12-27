@@ -8,6 +8,7 @@ on:
       - "RelocTunnel/**"
       - "RelocWidget/**"
       - "WLocMitm/**"
+      - "Vendor/**"
       - "project.yml"
       - ".github/workflows/build-ipa.yml"
 
@@ -23,10 +24,11 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer || true
           xcodebuild -version
 
-      - name: Fetch MITM static library
+      - name: Fetch MITM and virtual static libraries
         run: |
           git clone --depth 1 https://github.com/iiranlin/CatLoc /tmp/catloc-upstream
           cp /tmp/catloc-upstream/WLocMitm/libwloc_mitm.a WLocMitm/
+          cp /tmp/catloc-upstream/Vendor/idevice/libidevice_ffi.a Vendor/idevice/
 
       - name: Install XcodeGen
         run: brew install xcodegen
