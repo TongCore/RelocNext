@@ -520,6 +520,22 @@ struct ConfigurationView: View {
                     }
                     Button {
                         RelocTheme.hapticLight()
+                        if let url = URL(string: "https://xn--1lqq7iexp1vp.com/reloc/") {
+                            openURL(url)
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Label { Text("官网") } icon: {
+                                SettingsIconBadge(systemName: "globe", color: RelocTheme.emerald)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.forward")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }.tint(.primary)
+                    Button {
+                        RelocTheme.hapticLight()
                         if let url = URL(string: "https://xn--1lqq7iexp1vp.com/donate/") {
                             openURL(url)
                         }
