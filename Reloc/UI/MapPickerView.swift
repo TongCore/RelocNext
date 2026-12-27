@@ -1029,6 +1029,12 @@ struct MapPickerView: View {
 
             EngineModePicker(coordinator: engine)
 
+            EngineStatusBadges(coordinator: engine)
+
+            SpeedModePicker(coordinator: engine)
+
+            EngineEventList(coordinator: engine)
+
             HStack(alignment: .center, spacing: 11) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
