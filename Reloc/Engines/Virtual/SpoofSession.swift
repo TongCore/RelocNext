@@ -59,6 +59,7 @@ final class SpoofSession: ObservableObject {
     @Published var lastError: String?
     @Published var isBusy = false
     @Published var joystickActive = false
+    @Published private(set) var events: [ProtocolEvent] = []
 
     private var resendTimer: Timer?
     private var healthTimer: Timer?
@@ -72,7 +73,7 @@ final class SpoofSession: ObservableObject {
     var statusLabel: String { lastError ?? status.label }
 
     func teleport(to coordinate: CLLocationCoordinate2D?, pairing: PairingStore, tunnel: TunnelController) {
-        guard requireSetup(pairing: pairing, tunnel: tunnel) else { return }
+        guard requireSetup(pairing: pairing, tunnel: tunnel) else { appendEvent("虚拟定位启动失败", detail: lastError ?? "", isError: true); return }
         guard let coordinate else { lastError = "请先在地图选点或输入坐标。"; return }
         pin = coordinate
         apply(coordinate, pairing: pairing)
@@ -90,6 +91,7 @@ final class SpoofSession: ObservableObject {
         switch result {
         case .success:
             status = .idle
+            appendEvent("停止虚拟定位", detail: "")
             return true
         case .failure(let error):
             lastError = error.localizedDescription
@@ -110,6 +112,7 @@ final class SpoofSession: ObservableObject {
             guard simulated != nil else { return }
         }
         joystickActive = true
+        appendEvent("虚拟摇杆启动", detail: travelMode.title)
         joystickTimer?.invalidate()
         joystickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tickJoystick(pairing: pairing) }
@@ -126,9 +129,9 @@ final class SpoofSession: ObservableObject {
 
     func followRoute(_ coordinates: [CLLocationCoordinate2D], pairing: PairingStore, tunnel: TunnelController) {
         guard requireSetup(pairing: pairing, tunnel: tunnel), coordinates.count >= 2 else { return }
+        appendEvent("虚拟路线启动", detail: travelMode.title)
         routeTask?.cancel()
         stopJoystick()
-        let mode = travelMode
         routeTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             defer { if !Task.isCancelled { self.routeTask = nil } }
@@ -139,7 +142,7 @@ final class SpoofSession: ObservableObject {
                 if Task.isCancelled { break }
                 let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
                     .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
-                let speed = max(0.8, mode.baseSpeed * Double.random(in: 0.88...1.12))
+                let speed = max(0.8, self.travelMode.baseSpeed * Double.random(in: 0.88...1.12))
                 let stepMeters: CLLocationDistance = min(12, max(4, speed * 0.5))
                 let steps = max(1, Int(ceil(distance / stepMeters)))
                 for i in 1...steps {
@@ -155,6 +158,11 @@ final class SpoofSession: ObservableObject {
                 previous = next
             }
         }
+    }
+
+    private func appendEvent(_ name: String, detail: String, isError: Bool = false) {
+        events.append(ProtocolEvent(name: name, detail: detail, isError: isError))
+        if events.count > 100 { events.removeFirst(events.count - 100) }
     }
 
     private func requireSetup(pairing: PairingStore, tunnel: TunnelController) -> Bool {
@@ -185,9 +193,11 @@ final class SpoofSession: ObservableObject {
         isBusy = false
         switch result {
         case .success:
+            let wasActive = status == .active
             simulated = coordinate
             pin = coordinate
             status = .active
+            if !wasActive { appendEvent("虚拟定位已生效", detail: "") }
             lastError = nil
             beginBackground()
             startResend(pairing: pairing)
