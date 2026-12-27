@@ -3,6 +3,7 @@ import UIKit
 
 struct ConfigurationView: View {
     @ObservedObject var viewModel: RelocViewModel
+    @StateObject private var engine = EngineModeCoordinator.shared
     @Environment(\.openURL) private var openURL
     @State private var copiedPrefsURL = false
     @State private var showProxyRulesSheet = false
@@ -467,6 +468,38 @@ struct ConfigurationView: View {
                     Text(L10n.tr("settings.section.mfi"))
                 } footer: {
                     Text(L10n.tr("settings.mfi.footer"))
+                }
+
+                Section {
+                    EngineModePicker(coordinator: engine)
+                    HStack(spacing: 10) {
+                        Label { Text("隧道状态") } icon: {
+                            SettingsIconBadge(systemName: "network", color: RelocTheme.accent)
+                        }
+                        Spacer()
+                        Text(engine.mitm.tunnel.title)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    HStack(spacing: 10) {
+                        Label { Text("兼容性") } icon: {
+                            SettingsIconBadge(systemName: "checkmark.shield", color: RelocTheme.emerald)
+                        }
+                        Spacer()
+                        Text(MitmCompatibility.isVulnerable ? "系统版本可尝试" : "系统已修复")
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        Task { await engine.mitm.tunnel.prepare() }
+                    } label: {
+                        Label { Text("刷新 MITM 隧道状态") } icon: {
+                            SettingsIconBadge(systemName: "arrow.clockwise", color: .orange)
+                        }
+                    }
+                } header: {
+                    Text("定位模式 / MITM 本机代理")
+                } footer: {
+                    Text("MITM 通过内置隧道代理 gs-loc，需要支持 Network Extension 的签名，并会占用当前 VPN。不要同时开启防回弹的 gs-loc 拒绝规则。")
                 }
 
                 Section {

@@ -13,6 +13,7 @@ struct MapPickerView: View {
     }
 
     @ObservedObject var viewModel: RelocViewModel
+    @StateObject private var engine = EngineModeCoordinator.shared
     let switchToConfig: () -> Void
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -326,11 +327,19 @@ struct MapPickerView: View {
         .confirmationDialog(L10n.tr("map.stop_confirm.title"), isPresented: $showStopConfirm, titleVisibility: .visible) {
             Button(L10n.tr("map.stop_confirm.button"), role: .destructive) {
                 RelocTheme.hapticMedium()
-                viewModel.stopAndRestore()
+                engine.stopCurrent()
             }
             Button(L10n.tr("common.cancel"), role: .cancel) {}
         } message: {
             Text(L10n.tr("map.stop_confirm.message"))
+        }
+        .alert("MITM 已启动", isPresented: Binding(
+            get: { engine.mitm.successAlertTitle != nil },
+            set: { if !$0 { engine.mitm.successAlertTitle = nil } }
+        )) {
+            Button(L10n.tr("common.cancel"), role: .cancel) { engine.mitm.successAlertTitle = nil }
+        } message: {
+            Text(engine.mitm.successAlertTitle ?? "")
         }
         .alert(L10n.tr("route.save.title"), isPresented: $showSaveRouteAlert) {
             TextField(L10n.tr("route.save.placeholder"), text: $saveRouteName)
@@ -1018,6 +1027,8 @@ struct MapPickerView: View {
         VStack(alignment: .leading, spacing: 12) {
             sheetGrabber
 
+            EngineModePicker(coordinator: engine)
+
             HStack(alignment: .center, spacing: 11) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1164,6 +1175,21 @@ struct MapPickerView: View {
                 }
                 .padding(10)
                 .background(RelocTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if engine.mode == .mitm && (engine.mitm.hasActiveWork || engine.mitm.phase != .idle) {
+                HStack(spacing: 8) {
+                    Image(systemName: engine.mitm.locationConfirmed ? "checkmark.circle.fill" : "shield.lefthalf.filled")
+                        .foregroundStyle(engine.mitm.locationConfirmed ? RelocTheme.emerald : RelocTheme.accent)
+                    Text(engine.mitm.statusLabel)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                    Spacer()
+                    if engine.mitm.needsLocationRefresh || engine.mitm.needsRestoreRefresh {
+                        Button("刷新定位") { engine.mitm.requestLocationRefresh() }
+                            .font(.caption.weight(.bold))
+                    }
+                }
+                .padding(10)
+                .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if viewModel.snapshot.isRunning {
                 liveTriggerStatusBanner
             } else if viewModel.isRestoringRealLocation {
@@ -1183,18 +1209,19 @@ struct MapPickerView: View {
                     .font(.caption)
                     .foregroundStyle(RelocTheme.crimson)
                     .lineLimit(2)
-            } else if viewModel.isInspectedLocationDistant, let distMeters = viewModel.distanceFromRealLocationMeters {
+            } else if engine.mode == .accessory, viewModel.isInspectedLocationDistant, let distMeters = viewModel.distanceFromRealLocationMeters {
                 distantLocationWarningBanner(distMeters)
             }
 
             HStack(spacing: 10) {
-                if viewModel.snapshot.isRunning {
+                if viewModel.snapshot.isRunning || engine.mitm.hasActiveWork {
                     if viewModel.pendingLocation != nil {
                         RelocPrimaryButton(
                             title: L10n.tr("map.button.update_location"),
                             systemImage: "paperplane.fill",
                             gradient: RelocTheme.accentGradient
                         ) {
+                            engine.updateSelected()
                             viewModel.applyPendingLocationUpdate()
                         }
                     }
@@ -1210,9 +1237,9 @@ struct MapPickerView: View {
                         title: L10n.tr("map.button.start"),
                         systemImage: "paperplane.fill",
                         gradient: RelocTheme.accentGradient,
-                        disabled: !viewModel.canStartSession
+                        disabled: engine.mode == .accessory && !viewModel.canStartSession
                     ) {
-                        viewModel.start(mode: .send)
+                        engine.startSelected()
                     }
                 }
             }
