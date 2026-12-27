@@ -56,6 +56,8 @@ final class SpoofSession: ObservableObject {
     @Published var pin: CLLocationCoordinate2D?
     @Published var simulated: CLLocationCoordinate2D?
     @Published var travelMode: TravelMode = .walk
+    /// 自定义配速换算的速度（m/s），nil = 用 travelMode 预设速度。
+    @Published var customSpeedMps: Double?
     @Published var lastError: String?
     @Published var isBusy = false
     @Published var joystickActive = false
@@ -68,6 +70,8 @@ final class SpoofSession: ObservableObject {
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     private var joystickVector: CGVector = .zero
 
+    /// 当前生效速度：自定义配速优先，摇杆/路线每步实时读，改配速立即变速。
+    var currentSpeedMps: Double { customSpeedMps ?? travelMode.baseSpeed }
     var isSpoofing: Bool { status == .active || status == .reconnecting }
     var hasActiveWork: Bool { isBusy || isSpoofing || simulated != nil || joystickActive || routeTask != nil }
     var statusLabel: String { lastError ?? status.label }
@@ -142,7 +146,7 @@ final class SpoofSession: ObservableObject {
                 if Task.isCancelled { break }
                 let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
                     .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
-                let speed = max(0.8, self.travelMode.baseSpeed * Double.random(in: 0.88...1.12))
+                let speed = max(0.3, self.currentSpeedMps * Double.random(in: 0.88...1.12))
                 let stepMeters: CLLocationDistance = min(12, max(4, speed * 0.5))
                 let steps = max(1, Int(ceil(distance / stepMeters)))
                 for i in 1...steps {
@@ -217,7 +221,7 @@ final class SpoofSession: ObservableObject {
         guard joystickActive, let current = simulated else { return }
         let magnitude = hypot(joystickVector.dx, joystickVector.dy)
         guard magnitude > 0.08 else { return }
-        let speed = travelMode.baseSpeed * min(1.0, magnitude) * Double.random(in: 0.9...1.1)
+        let speed = currentSpeedMps * min(1.0, magnitude) * Double.random(in: 0.9...1.1)
         let meters = speed * 0.25
         let next = offset(coordinate: current,
                           eastMeters: joystickVector.dx / magnitude * meters,
