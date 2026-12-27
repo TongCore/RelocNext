@@ -5,6 +5,9 @@ on:
   push:
     paths:
       - "Reloc/**"
+      - "RelocTunnel/**"
+      - "RelocWidget/**"
+      - "WLocMitm/**"
       - "project.yml"
       - ".github/workflows/build-ipa.yml"
 
@@ -19,6 +22,11 @@ jobs:
         run: |
           sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer || true
           xcodebuild -version
+
+      - name: Fetch MITM static library
+        run: |
+          git clone --depth 1 https://github.com/iiranlin/CatLoc /tmp/catloc-upstream
+          cp /tmp/catloc-upstream/WLocMitm/libwloc_mitm.a WLocMitm/
 
       - name: Install XcodeGen
         run: brew install xcodegen
