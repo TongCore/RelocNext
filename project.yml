@@ -65,6 +65,7 @@ targets:
         UIBackgroundModes:
           - location
           - audio
+        NSSupportsLiveActivities: true
         CFBundleURLTypes:
           - CFBundleURLName: dev.relocnext.ios
             CFBundleURLSchemes:
@@ -100,9 +101,30 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
     dependencies:
-      - sdk: Security.framework
+      - target: RelocWidget
+        embed: true
+    - sdk: Security.framework
       - sdk: MapKit.framework
       - sdk: CoreLocation.framework
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework
       - sdk: AppIntents.framework
+
+  RelocWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.1"
+    sources:
+      - path: RelocWidget
+      - path: Reloc/Core/Swift/LocationActivityAttributes.swift
+    info:
+      path: RelocWidget/Info.plist
+      properties:
+        CFBundleDisplayName: RelocWidget
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.relocnext.ios.widget
+        INFOPLIST_FILE: RelocWidget/Info.plist
+        SKIP_INSTALL: true
