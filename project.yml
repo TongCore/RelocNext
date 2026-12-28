@@ -44,8 +44,8 @@ targets:
       path: Reloc/Info.plist
       properties:
         CFBundleDisplayName: Reloc
-        CFBundleShortVersionString: "2.1.1"
-        CFBundleVersion: "24"
+        CFBundleShortVersionString: "2.1.2"
+        CFBundleVersion: "25"
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: false
         UIFileSharingEnabled: false
@@ -163,8 +163,8 @@ targets:
       path: RelocTunnel/Info.plist
       properties:
         CFBundleDisplayName: Reloc 隧道
-        CFBundleShortVersionString: "2.1.1"
-        CFBundleVersion: "24"
+        CFBundleShortVersionString: "2.1.2"
+        CFBundleVersion: "25"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"

@@ -48,8 +48,40 @@ final class EngineModeCoordinator: ObservableObject {
         // ConfigurationView already observe it directly, so forwarding it here
         // invalidated the whole map page a second time on every VM publish
         // (snapshot/progress/events at 2-4 Hz while running).
-        for publisher in [mitm.objectWillChange, mitm.tunnel.objectWillChange, virtual.objectWillChange, pairing.objectWillChange, tunnel.objectWillChange] {
-            publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        // Forward only the publishers the UI actually reads. Forwarding each
+        // engine's objectWillChange meant virtual route/joystick steps
+        // (simulated/pin writes several times a second) and MITM event
+        // appends re-rendered the whole map page + settings tab.
+        let uiPublishers: [AnyPublisher<Void, Never>] = [
+            mitm.$phase.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$isActive.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$locationConfirmed.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$needsLocationRefresh.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$restoringRealLocation.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$needsRestoreRefresh.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$message.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$successAlertTitle.map { _ in () }.eraseToAnyPublisher(),
+            mitm.$events.map { _ in () }.eraseToAnyPublisher(),
+            mitm.tunnel.$status.map { _ in () }.eraseToAnyPublisher(),
+            mitm.tunnel.$isBusy.map { _ in () }.eraseToAnyPublisher(),
+            mitm.tunnel.$message.map { _ in () }.eraseToAnyPublisher(),
+            virtual.$status.map { _ in () }.eraseToAnyPublisher(),
+            virtual.$isBusy.map { _ in () }.eraseToAnyPublisher(),
+            virtual.$joystickActive.map { _ in () }.eraseToAnyPublisher(),
+            virtual.$lastError.map { _ in () }.eraseToAnyPublisher(),
+            virtual.$travelMode.map { _ in () }.eraseToAnyPublisher(),
+            virtual.$customSpeedMps.map { _ in () }.eraseToAnyPublisher(),
+            virtual.$events.map { _ in () }.eraseToAnyPublisher(),
+            pairing.$hasPairingFile.map { _ in () }.eraseToAnyPublisher(),
+            tunnel.$kind.map { _ in () }.eraseToAnyPublisher(),
+            tunnel.$address.map { _ in () }.eraseToAnyPublisher(),
+            tunnel.$internalStatus.map { _ in () }.eraseToAnyPublisher(),
+            tunnel.$externalRoute.map { _ in () }.eraseToAnyPublisher(),
+            tunnel.$isBusy.map { _ in () }.eraseToAnyPublisher(),
+            tunnel.$message.map { _ in () }.eraseToAnyPublisher(),
+        ]
+        for publisher in uiPublishers {
+            publisher.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         }
         // 恢复上次保存的自定义配速到虚拟引擎（外设速度已由 RelocViewModel 持久化）。
         if customPaceSecondsPerKm > 0 {
@@ -264,10 +296,15 @@ extension EngineModeCoordinator {
 
 struct EngineStatusBadges: View {
     @ObservedObject var coordinator: EngineModeCoordinator
+    // Observe telemetry here only: the accessory badge reads
+    // coreLocation.latest, which the coordinator does not forward, so it
+    // went stale; forwarding it there would re-render the whole page at
+    // 1 Hz instead of just these four capsules.
+    @ObservedObject private var coreLocation = RelocViewModel.shared.coreLocation
 
     var body: some View {
         HStack(spacing: 6) {
-            badge("外设", coordinator.accessoryBadge)
+            badge("外设", coreLocation.latest?.isProducedByAccessory)
             badge("虚拟", coordinator.virtualBadge)
             badge("MITM", coordinator.mitmBadge)
             badge("隧道", coordinator.tunnelBadge)

@@ -3139,15 +3139,26 @@ private final class HeadingPuckAnnotationView: MKAnnotationView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var lastConfiguredRadians: CGFloat?
+    private var lastConfiguredRunning: Bool?
+
     func configure(headingDegrees: Double, mapHeading: CLLocationDirection, isRunning: Bool, animated: Bool) {
-        let color = isRunning ? UIColor(RelocTheme.emerald) : UIColor(RelocTheme.accent)
-        badge.backgroundColor = color
-        pointerTipLayer.fillColor = color.cgColor
+        // updateUIView runs on every page publish (2 Hz while running);
+        // restarting a 0.16 s UIView animation each time kept the puck
+        // layer animating constantly even when nothing changed.
+        if lastConfiguredRunning != isRunning {
+            lastConfiguredRunning = isRunning
+            let color = isRunning ? UIColor(RelocTheme.emerald) : UIColor(RelocTheme.accent)
+            badge.backgroundColor = color
+            pointerTipLayer.fillColor = color.cgColor
+        }
 
         guard headingDegrees.isFinite else { return }
         let relativeDeg = headingDegrees - (mapHeading.isFinite ? mapHeading : 0.0)
         let norm = (relativeDeg.truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
         let radians = CGFloat(norm * .pi / 180.0)
+        if let last = lastConfiguredRadians, abs(last - radians) < 0.001 { return }
+        lastConfiguredRadians = radians
         let shouldAnimate = animated && hasAppliedInitialHeading
         hasAppliedInitialHeading = true
         if shouldAnimate {

@@ -3,7 +3,11 @@ import SwiftUI
 
 @main
 struct RelocApp: App {
-    @ObservedObject private var viewModel = RelocViewModel.shared
+    // Deliberately NOT @ObservedObject: RelocViewModel publishes at up to
+    // 2 Hz while running, and observing it here re-evaluated the whole
+    // Scene (all three tabs) on every publish, on top of ContentView's
+    // own observation. Language/appearance modifiers live in ContentView.
+    private let viewModel = RelocViewModel.shared
 
     init() {
         RelocAppShortcuts.updateAppShortcutParameters()
@@ -11,17 +15,8 @@ struct RelocApp: App {
     }
 
     var body: some Scene {
-        let isRTL = viewModel.appLanguage.isRTL
         WindowGroup {
             ContentView(viewModel: viewModel)
-                .id(isRTL)
-                .tint(RelocTheme.accent)
-                .preferredColorScheme(viewModel.appearanceMode.colorScheme)
-                .environment(\.locale, viewModel.appLanguage.locale)
-                .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
-                .onAppear {
-                    RelocViewModel.applyLayoutDirection(isRTL: isRTL)
-                }
                 .onOpenURL { url in
                     viewModel.handleIncomingURL(url)
                 }
@@ -35,6 +30,7 @@ struct ContentView: View {
     @AppStorage("reloc.startupNoticeConfirmedV1") private var startupNoticeConfirmed = false
 
     var body: some View {
+        let isRTL = viewModel.appLanguage.isRTL
         TabView(selection: $viewModel.selectedTab) {
             MapPickerView(viewModel: viewModel, switchToConfig: { viewModel.selectedTab = 1 })
                 .tabItem {
@@ -54,7 +50,13 @@ struct ContentView: View {
                 }
                 .tag(2)
         }
+        .id(isRTL)
+        .tint(RelocTheme.accent)
+        .preferredColorScheme(viewModel.appearanceMode.colorScheme)
+        .environment(\.locale, viewModel.appLanguage.locale)
+        .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
         .onAppear {
+            RelocViewModel.applyLayoutDirection(isRTL: isRTL)
             viewModel.processPendingInboxFiles()
         }
         .relocOnChange(of: scenePhase) { phase in
