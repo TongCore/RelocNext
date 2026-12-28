@@ -2389,6 +2389,13 @@ public final class RelocViewModel: ObservableObject {
         newSession.start(configuration: config, mfiSigner: mfiSigner)
     }
 
+    /// True while an accessory session object exists, even if the
+    /// published running/route flags have not caught up yet. The stop
+    /// button keys off this so a live session can never be skipped.
+    public var hasLiveSession: Bool {
+        session != nil || snapshot.isRunning || isRouteSessionActive || isJoystickSessionActive
+    }
+
     public func stopAndRestore() {
         cancelTriggerTasks()
         let activeSession = session
@@ -2401,6 +2408,11 @@ public final class RelocViewModel: ObservableObject {
         isJoystickSessionActive = false
         joystickProgress = nil
         joystickCruiseLocked = false
+        // Return the bottom card to the normal fixed-location page.
+        // isRouteMode/isJoystickMode also key off controlMode, so leaving
+        // it at .route/.joystick kept the route card up after stopping
+        // and looked like the stop button did nothing.
+        controlMode = .fixed
         activeSession?.stop()
         keepAlive.stop()
         coreLocation.setExternalFeedActive(false)
@@ -3407,6 +3419,11 @@ public final class RelocViewModel: ObservableObject {
         isJoystickSessionActive = false
         joystickProgress = nil
         joystickCruiseLocked = false
+        // Return the bottom card to the normal fixed-location page.
+        // isRouteMode/isJoystickMode also key off controlMode, so leaving
+        // it at .route/.joystick kept the route card up after stopping
+        // and looked like the stop button did nothing.
+        controlMode = .fixed
         activeSession?.stop()
         keepAlive.stop()
         coreLocation.setExternalFeedActive(false)

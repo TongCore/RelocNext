@@ -331,7 +331,12 @@ struct MapPickerView: View {
         .confirmationDialog(L10n.tr("map.stop_confirm.title"), isPresented: $showStopConfirm, titleVisibility: .visible) {
             Button(L10n.tr("map.stop_confirm.button"), role: .destructive) {
                 RelocTheme.hapticMedium()
-                engine.stopCurrent()
+                // Dismiss the popover first and stop on the next runloop:
+                // stopping synchronously switches the bottom card in the
+                // same update, which can swallow the dismissal and leave
+                // the confirm popover stuck over the route card.
+                showStopConfirm = false
+                DispatchQueue.main.async { engine.stopCurrent() }
             }
             Button(L10n.tr("common.cancel"), role: .cancel) {}
         } message: {

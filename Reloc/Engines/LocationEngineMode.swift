@@ -93,7 +93,9 @@ final class EngineModeCoordinator: ObservableObject {
     }
 
     var isAnyRunning: Bool {
-        RelocViewModel.shared.snapshot.isRunning || mitm.hasActiveWork || virtual.hasActiveWork
+        let vm = RelocViewModel.shared
+        return vm.snapshot.isRunning || vm.isRouteSessionActive || vm.isJoystickSessionActive
+            || mitm.hasActiveWork || virtual.hasActiveWork
     }
 
     func requestMode(_ target: LocationEngineMode) {
@@ -131,7 +133,7 @@ final class EngineModeCoordinator: ObservableObject {
         // an idle engine and the waiting route session kept running.
         let vm = RelocViewModel.shared
         var stoppedAny = false
-        if vm.snapshot.isRunning || vm.isRouteSessionActive || vm.isJoystickSessionActive {
+        if vm.hasLiveSession {
             vm.stopAndRestore()
             stoppedAny = true
         }
@@ -156,6 +158,9 @@ final class EngineModeCoordinator: ObservableObject {
             }
         }
         LiveActivityManager.shared.end()
+        // The coordinator does not forward RelocViewModel, so nudge
+        // coordinator observers (mode picker enable state) explicitly.
+        objectWillChange.send()
     }
 }
 
