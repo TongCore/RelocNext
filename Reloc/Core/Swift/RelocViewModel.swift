@@ -291,6 +291,7 @@ public final class RelocViewModel: ObservableObject {
     private var lastSnapshotPublishAt: TimeInterval = 0
     private var lastProgressPublishAt: TimeInterval = 0
     private var pendingEvents: [ProtocolEvent] = []
+    private var lastDiagnosticAckMilestone = 0
     private var eventFlushTask: Task<Void, Never>?
     private var routePlanningTask: Task<Void, Never>?
     private var routePlanningGeneration: Int = 0
@@ -2079,6 +2080,7 @@ public final class RelocViewModel: ObservableObject {
     // MARK: - Location Injection Session
 
     public func start(mode: SessionMode, durationOverrideSeconds: TimeInterval? = nil) {
+        DiagnosticLog.shared.log("外设", "开始定格会话")
         startSessionInternal(
             mode: mode,
             trajectoryDriver: nil,
@@ -2088,6 +2090,7 @@ public final class RelocViewModel: ObservableObject {
     }
 
     public func startRouteSession(durationOverrideSeconds: TimeInterval? = nil) {
+        DiagnosticLog.shared.log("外设", "开始轨迹会话（路线点 \(plannedRoutePoints.count)）")
         guard !snapshot.isRunning, plannedRoutePoints.count >= 2 else { return }
         isFreehandDrawing = false
         guard let driver = TrajectoryDriver(
@@ -2130,6 +2133,7 @@ public final class RelocViewModel: ObservableObject {
     }
 
     public func startJoystickSession(durationOverrideSeconds: TimeInterval? = nil) {
+        DiagnosticLog.shared.log("外设", "开始摇杆会话")
         guard !snapshot.isRunning else { return }
         isFreehandDrawing = false
         if let pending = pendingLocation {
@@ -2262,6 +2266,21 @@ public final class RelocViewModel: ObservableObject {
                         || self.snapshot.authenticated != snap.authenticated
                         || self.snapshot.activeSentences != snap.activeSentences
                         || self.snapshot.lastError != snap.lastError
+
+                    if stateChanged {
+                        DiagnosticLog.shared.log(
+                            "外设",
+                            "状态 运行=\(snap.isRunning) 链路=\(snap.linkReady) 识别=\(snap.identified) 认证=\(snap.authenticated) 订阅句=\(snap.activeSentences.count) ACK=\(snap.packetsAcknowledged)"
+                                + (snap.lastError.map { " 错误=\($0)" } ?? "")
+                        )
+                    }
+                    let ackMilestone = snap.packetsAcknowledged / 100
+                    if ackMilestone > self.lastDiagnosticAckMilestone {
+                        self.lastDiagnosticAckMilestone = ackMilestone
+                        DiagnosticLog.shared.log("外设", "ACK 达到 \(snap.packetsAcknowledged)")
+                    } else if snap.packetsAcknowledged < self.lastDiagnosticAckMilestone * 100 {
+                        self.lastDiagnosticAckMilestone = ackMilestone
+                    }
 
                     let nowUptime = ProcessInfo.processInfo.systemUptime
                     // Foreground: cap snapshot publishes at 2 Hz while locking
@@ -2397,6 +2416,11 @@ public final class RelocViewModel: ObservableObject {
     }
 
     public func stopAndRestore() {
+        DiagnosticLog.shared.log(
+            "外设",
+            "停止并恢复（运行=\(snapshot.isRunning) ACK=\(snapshot.packetsAcknowledged) 轨迹=\(isRouteSessionActive) 摇杆=\(isJoystickSessionActive)）"
+        )
+        lastDiagnosticAckMilestone = 0
         cancelTriggerTasks()
         let activeSession = session
         session = nil

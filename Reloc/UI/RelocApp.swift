@@ -10,6 +10,8 @@ struct RelocApp: App {
     private let viewModel = RelocViewModel.shared
 
     init() {
+        // 尽早启动诊断日志（卡顿检测 + 启动记录），只在日志页展示。
+        _ = DiagnosticLog.shared
         RelocAppShortcuts.updateAppShortcutParameters()
         RelocViewModel.applyLayoutDirection(isRTL: RelocViewModel.shared.appLanguage.isRTL)
     }

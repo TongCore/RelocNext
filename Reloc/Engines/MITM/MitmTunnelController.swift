@@ -19,7 +19,12 @@ final class MitmTunnelController: ObservableObject {
     private static let ifaceKey = "catloc.mitm.interfaceAddress"
     private static let peerKey = "catloc.mitm.peerAddress"
 
-    @Published private(set) var status: Status
+    @Published private(set) var status: Status {
+        didSet {
+            guard status != oldValue else { return }
+            DiagnosticLog.shared.log("隧道", "MITM 隧道 \(Self.statusLabel(oldValue)) → \(Self.statusLabel(status))")
+        }
+    }
     @Published private(set) var interfaceAddress: String
     @Published private(set) var peerAddress: String
     @Published private(set) var mitmMode = false
@@ -77,6 +82,18 @@ final class MitmTunnelController: ObservableObject {
 
     var isConnected: Bool {
         status == .connected
+    }
+
+    private static func statusLabel(_ status: Status) -> String {
+        switch status {
+        case .unavailable: return "无扩展"
+        case .notConfigured: return "未配置"
+        case .disconnected: return "未连接"
+        case .connecting: return "连接中"
+        case .connected: return "已连接"
+        case .disconnecting: return "断开中"
+        case .failed(let reason): return "失败（\(reason)）"
+        }
     }
 
     var title: String {

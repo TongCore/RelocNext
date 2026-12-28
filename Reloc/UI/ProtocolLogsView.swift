@@ -4,6 +4,7 @@ import UIKit
 struct ProtocolLogsView: View {
     @ObservedObject var viewModel: RelocViewModel
     @ObservedObject private var monitor: LiveCoreLocationMonitor
+    @ObservedObject private var diagnostic = DiagnosticLog.shared
     @State private var filterText = ""
     @State private var categoryFilter: LogCategory = .all
     @State private var copiedBanner = false
@@ -13,12 +14,14 @@ struct ProtocolLogsView: View {
         case all
         case nmea
         case errors
+        case diagnostic
         var id: String { rawValue }
         var title: String {
             switch self {
             case .all: return L10n.tr("logs.category.all")
             case .nmea: return L10n.tr("logs.category.nmea")
             case .errors: return L10n.tr("logs.category.errors")
+            case .diagnostic: return "诊断"
             }
         }
     }
@@ -50,12 +53,22 @@ struct ProtocolLogsView: View {
             }
         case .errors:
             base = viewModel.events.filter(\.isError)
+        case .diagnostic:
+            base = []
         }
 
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }
         return base.filter {
             $0.name.lowercased().contains(q) || $0.detail.lowercased().contains(q)
+        }
+    }
+
+    private var filteredDiagnosticEntries: [DiagnosticLog.Entry] {
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return diagnostic.entries }
+        return diagnostic.entries.filter {
+            $0.category.lowercased().contains(q) || $0.message.lowercased().contains(q)
         }
     }
 
@@ -88,7 +101,10 @@ struct ProtocolLogsView: View {
                         }
                     }
                     Spacer()
-                    Text(L10n.format("logs.events_count", events.count))
+                    Text(L10n.format(
+                        "logs.events_count",
+                        categoryFilter == .diagnostic ? filteredDiagnosticEntries.count : events.count
+                    ))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -97,7 +113,9 @@ struct ProtocolLogsView: View {
 
                 Divider()
 
-                if events.isEmpty {
+                if categoryFilter == .diagnostic {
+                    diagnosticList
+                } else if events.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "waveform.path.ecg.rectangle")
                             .font(.system(size: 40))
@@ -174,7 +192,9 @@ struct ProtocolLogsView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
-                        UIPasteboard.general.string = viewModel.exportedLogsText()
+                        UIPasteboard.general.string = categoryFilter == .diagnostic
+                            ? diagnostic.exportedText()
+                            : viewModel.exportedLogsText()
                         RelocTheme.hapticLight()
                         copiedBanner = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
@@ -183,14 +203,103 @@ struct ProtocolLogsView: View {
                     } label: {
                         Image(systemName: copiedBanner ? "checkmark" : "doc.on.doc")
                     }
-                    .disabled(viewModel.events.isEmpty)
+                    .disabled(categoryFilter == .diagnostic
+                        ? diagnostic.allEntries.isEmpty
+                        : viewModel.events.isEmpty)
 
                     Button(role: .destructive) {
-                        viewModel.clearLogs()
+                        if categoryFilter == .diagnostic {
+                            diagnostic.clear()
+                        } else {
+                            viewModel.clearLogs()
+                        }
                     } label: {
                         Image(systemName: "trash")
                     }
-                    .disabled(viewModel.events.isEmpty)
+                    .disabled(categoryFilter == .diagnostic
+                        ? diagnostic.allEntries.isEmpty
+                        : viewModel.events.isEmpty)
+                }
+            }
+        }
+    }
+
+    private var diagnosticList: some View {
+        let entries = filteredDiagnosticEntries
+        return VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "stethoscope")
+                        .foregroundStyle(RelocTheme.accent)
+                    Text("诊断日志")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("卡顿 \(diagnostic.hangCount) 次 · 最长 \(diagnostic.maxHangMilliseconds) ms")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(diagnostic.hangCount > 0 ? RelocTheme.crimson : .secondary)
+                }
+                Text("记录模式切换、开始/停止、隧道状态和主线程卡顿，不记坐标。复现问题后点右上角复制，把日志发回来就能看出卡在哪一步。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("\(DiagnosticLog.versionSummary()) · 内存约 \(DiagnosticLog.memoryFootprintMB()) MB · 热状态 \(DiagnosticLog.thermalStateLabel())")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            if entries.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "stethoscope")
+                        .font(.system(size: 40))
+                        .foregroundStyle(RelocTheme.accent.opacity(0.6))
+                    Text("暂无诊断记录")
+                        .font(.headline)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(entries) { entry in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(entry.category)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            (entry.category == "卡顿" ? RelocTheme.crimson : RelocTheme.accent)
+                                                .opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(entry.category == "卡顿" ? RelocTheme.crimson : RelocTheme.accent)
+                                    Text(entry.message)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Text(Self.timeFormatter.string(from: entry.timestamp))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 14)
+                            }
+                            Color.clear
+                                .frame(height: 1)
+                                .id(Self.bottomAnchorID)
+                        }
+                        .padding(.vertical, 10)
+                    }
+                    .background(Color(.systemBackground))
+                    .onAppear {
+                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                    }
+                    .relocOnChange(of: entries.last?.id) { newID in
+                        guard newID != nil else { return }
+                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                    }
                 }
             }
         }

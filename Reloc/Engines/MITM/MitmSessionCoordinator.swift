@@ -15,9 +15,19 @@ enum MitmSessionPhase: Equatable {
 final class MitmSessionCoordinator: ObservableObject {
     static let shared = MitmSessionCoordinator()
 
-    @Published private(set) var phase: MitmSessionPhase = .idle
+    @Published private(set) var phase: MitmSessionPhase = .idle {
+        didSet {
+            guard phase != oldValue else { return }
+            DiagnosticLog.shared.log("MITM", "阶段 \(Self.phaseLabel(oldValue)) → \(Self.phaseLabel(phase))")
+        }
+    }
     @Published private(set) var isActive = false
-    @Published private(set) var locationConfirmed = false
+    @Published private(set) var locationConfirmed = false {
+        didSet {
+            guard locationConfirmed != oldValue else { return }
+            DiagnosticLog.shared.log("MITM", locationConfirmed ? "系统已采用模拟位置" : "模拟位置确认已清除")
+        }
+    }
     @Published private(set) var needsLocationRefresh = false
     @Published private(set) var restoringRealLocation = false
     @Published private(set) var needsRestoreRefresh = false
@@ -388,5 +398,17 @@ final class MitmSessionCoordinator: ObservableObject {
     private func appendEvent(_ name: String, detail: String, isError: Bool) {
         events.append(ProtocolEvent(name: name, detail: detail, isError: isError))
         if events.count > 200 { events.removeFirst(events.count - 200) }
+        // 诊断日志只记事件名：detail 里含目标坐标，不进诊断日志。
+        DiagnosticLog.shared.log("MITM", isError ? "⚠️ \(name)" : name)
+    }
+
+    private static func phaseLabel(_ phase: MitmSessionPhase) -> String {
+        switch phase {
+        case .idle: return "待开始"
+        case .openingTunnel: return "启动隧道中"
+        case .active: return "运行中"
+        case .stopping: return "停止中"
+        case .failed(let reason): return "失败（\(reason)）"
+        }
     }
 }

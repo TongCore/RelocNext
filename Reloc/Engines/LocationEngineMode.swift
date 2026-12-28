@@ -99,12 +99,18 @@ final class EngineModeCoordinator: ObservableObject {
     }
 
     func requestMode(_ target: LocationEngineMode) {
-        guard target != mode, !isAnyRunning else { return }
+        guard target != mode else { return }
+        guard !isAnyRunning else {
+            DiagnosticLog.shared.log("模式", "运行中拒绝切换到 \(target.title)")
+            return
+        }
+        DiagnosticLog.shared.log("模式", "切换 \(mode.title) → \(target.title)")
         mode = target
     }
 
     func startSelected() {
         let vm = RelocViewModel.shared
+        DiagnosticLog.shared.log("模式", "开始 \(mode.title)（控制方式 \(vm.controlMode.rawValue)）")
         switch mode {
         case .accessory:
             vm.start(mode: .send)
@@ -119,6 +125,7 @@ final class EngineModeCoordinator: ObservableObject {
 
     func updateSelected() {
         let vm = RelocViewModel.shared
+        DiagnosticLog.shared.log("模式", "更新目标 \(mode.title)")
         if mode == .mitm {
             mitm.update(target: vm.inspectedLocation, name: vm.selectedPlaceName)
         } else if mode == .virtual {
@@ -132,6 +139,10 @@ final class EngineModeCoordinator: ObservableObject {
         // when the persisted mode was MITM/virtual the stop button stopped
         // an idle engine and the waiting route session kept running.
         let vm = RelocViewModel.shared
+        DiagnosticLog.shared.log(
+            "模式",
+            "停止并恢复（当前 \(mode.title) · 外设运行 \(vm.hasLiveSession) · MITM \(mitm.hasActiveWork) · 虚拟 \(virtual.hasActiveWork) · ACK \(vm.snapshot.packetsAcknowledged)）"
+        )
         var stoppedAny = false
         if vm.hasLiveSession {
             vm.stopAndRestore()

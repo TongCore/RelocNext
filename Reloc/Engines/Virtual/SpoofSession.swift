@@ -167,6 +167,8 @@ final class SpoofSession: ObservableObject {
     private func appendEvent(_ name: String, detail: String, isError: Bool = false) {
         events.append(ProtocolEvent(name: name, detail: detail, isError: isError))
         if events.count > 100 { events.removeFirst(events.count - 100) }
+        let suffix = detail.isEmpty ? "" : "（\(detail)）"
+        DiagnosticLog.shared.log("虚拟", (isError ? "⚠️ " : "") + name + suffix)
     }
 
     private func requireSetup(pairing: PairingStore, tunnel: TunnelController) -> Bool {
