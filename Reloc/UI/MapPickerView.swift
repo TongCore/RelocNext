@@ -1464,6 +1464,7 @@ struct MapPickerView: View {
                         gradient: RelocTheme.accentGradient,
                         disabled: !viewModel.canStartSession
                     ) {
+                        engine.mode = .accessory
                         viewModel.startJoystickSession()
                     }
                 }
@@ -1992,6 +1993,7 @@ struct MapPickerView: View {
                         gradient: RelocTheme.emeraldGradient,
                         disabled: !viewModel.canStartRouteSession
                     ) {
+                        engine.mode = .accessory
                         viewModel.startRouteSession()
                     }
                 }

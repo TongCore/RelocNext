@@ -93,13 +93,35 @@ final class EngineModeCoordinator: ObservableObject {
     }
 
     func stopCurrent() {
-        switch mode {
-        case .accessory:
-            RelocViewModel.shared.stopAndRestore()
-        case .mitm:
+        // Stop whatever is actually running, not only the selected mode:
+        // route/joystick sessions drive the accessory engine directly, so
+        // when the persisted mode was MITM/virtual the stop button stopped
+        // an idle engine and the waiting route session kept running.
+        let vm = RelocViewModel.shared
+        var stoppedAny = false
+        if vm.snapshot.isRunning || vm.isRouteSessionActive || vm.isJoystickSessionActive {
+            vm.stopAndRestore()
+            stoppedAny = true
+        }
+        if mitm.hasActiveWork {
             mitm.stop()
-        case .virtual:
+            stoppedAny = true
+        }
+        if virtual.hasActiveWork {
             virtual.stop()
+            stoppedAny = true
+        }
+        if !stoppedAny {
+            // Nothing flagged active (e.g. MITM restore-confirmation limbo):
+            // keep the old force-reset behaviour for the selected mode.
+            switch mode {
+            case .accessory:
+                vm.stopAndRestore()
+            case .mitm:
+                mitm.stop()
+            case .virtual:
+                virtual.stop()
+            }
         }
         LiveActivityManager.shared.end()
     }
