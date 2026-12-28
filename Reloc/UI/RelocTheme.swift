@@ -54,7 +54,14 @@ struct RelocGlassCard: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(padding)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            // Shadow on the material shape only: shadowing the whole
+            // card composite forces an offscreen pass over the moving
+            // map backdrop on every frame.
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.regularMaterial)
+                    .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
@@ -66,7 +73,6 @@ struct RelocGlassCard: ViewModifier {
                         lineWidth: 0.8
                     )
             )
-            .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
     }
 }
 
@@ -103,7 +109,7 @@ struct MapHUDIconButton: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(isActive ? .white : .primary)
                 .frame(width: 42, height: 42)
-                .background(
+                .background {
                     Group {
                         if isActive {
                             Circle().fill(activeColor)
@@ -111,12 +117,12 @@ struct MapHUDIconButton: View {
                             Circle().fill(.regularMaterial)
                         }
                     }
-                )
+                    .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                }
                 .overlay(
                     Circle()
                         .strokeBorder(Color.white.opacity(isActive ? 0.25 : 0.22), lineWidth: 0.7)
                 )
-                .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
         }
     }
 }
@@ -146,11 +152,11 @@ struct RelocPrimaryButton: View {
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 8)
             .padding(.vertical, 12)
-            .background(
+            .background {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(disabled ? LinearGradient(colors: [.gray.opacity(0.45), .gray.opacity(0.45)], startPoint: .top, endPoint: .bottom) : gradient)
-            )
-            .shadow(color: disabled ? .clear : .black.opacity(0.15), radius: 6, y: 3)
+                    .shadow(color: disabled ? .clear : .black.opacity(0.15), radius: 6, y: 3)
+            }
         }
         .disabled(disabled)
     }

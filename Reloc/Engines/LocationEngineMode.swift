@@ -44,12 +44,19 @@ final class EngineModeCoordinator: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
 
     private init() {
-        for publisher in [mitm.objectWillChange, mitm.tunnel.objectWillChange, virtual.objectWillChange, pairing.objectWillChange, tunnel.objectWillChange, RelocViewModel.shared.objectWillChange] {
+        // RelocViewModel is deliberately NOT forwarded: MapPickerView and
+        // ConfigurationView already observe it directly, so forwarding it here
+        // invalidated the whole map page a second time on every VM publish
+        // (snapshot/progress/events at 2-4 Hz while running).
+        for publisher in [mitm.objectWillChange, mitm.tunnel.objectWillChange, virtual.objectWillChange, pairing.objectWillChange, tunnel.objectWillChange] {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         }
         // 恢复上次保存的自定义配速到虚拟引擎（外设速度已由 RelocViewModel 持久化）。
         if customPaceSecondsPerKm > 0 {
             virtual.customSpeedMps = 1000.0 / customPaceSecondsPerKm
+        }
+        tunnel.onExternalDisconnect = { [weak self] in
+            self?.virtual.handleTunnelDisconnected()
         }
     }
 
@@ -223,9 +230,12 @@ extension EngineModeCoordinator {
         return total > 0 ? total : nil
     }
 
-    /// 三引擎事件合并，最新在前。
+    /// 三引擎事件合并，最新在前。只展示 8 条且各列表按时间追加，
+    /// 取每份末尾 8 条再合并排序，避免每次渲染全量排序 300+ 条。
     var mergedEvents: [ProtocolEvent] {
-        (RelocViewModel.shared.events + mitm.events + virtual.events)
+        (Array(RelocViewModel.shared.events.suffix(8))
+            + Array(mitm.events.suffix(8))
+            + Array(virtual.events.suffix(8)))
             .sorted { $0.timestamp > $1.timestamp }
     }
 }
@@ -323,7 +333,8 @@ struct EngineEventList: View {
     @State private var expanded = false
 
     var body: some View {
-        let events = coordinator.mergedEvents
+        // Collapsed (the common case): skip the merge entirely.
+        let events = expanded ? coordinator.mergedEvents : []
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 RelocTheme.hapticLight()

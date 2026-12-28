@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 @preconcurrency import NetworkExtension
 
 @MainActor
@@ -28,6 +29,7 @@ final class MitmTunnelController: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var ownedBySession = false
     private var statusObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
 
     nonisolated static var isBundled: Bool {
         bundledProviderIdentifier != nil
@@ -51,11 +53,25 @@ final class MitmTunnelController: ObservableObject {
         self.interfaceAddress = defaults.string(forKey: Self.ifaceKey) ?? MitmTunnelConfiguration.defaultIfaceIP
         self.peerAddress = defaults.string(forKey: Self.peerKey) ?? MitmTunnelConfiguration.defaultPeerIP
         self.status = Self.isBundled ? .notConfigured : .unavailable
+        // Returning from Settings / another VPN: re-read system state so a
+        // tunnel connected/disconnected outside the app never leaves stale
+        // status that blocks reconnect until app restart.
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isBusy else { return }
+                await self.prepare()
+            }
+        }
     }
 
     deinit {
         if let statusObserver {
             NotificationCenter.default.removeObserver(statusObserver)
+        }
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
         }
     }
 
@@ -327,6 +343,21 @@ final class MitmTunnelController: ObservableObject {
             Task { @MainActor in
                 guard let self, let manager = self.manager else { return }
                 self.status = Self.status(from: manager.connection.status)
+                // Switched to another VPN / disconnected in Settings: fully
+                // reset session ownership so the next start is not stuck
+                // behind stale busy/owned state.
+                switch self.status {
+                case .disconnected, .notConfigured:
+                    self.isBusy = false
+                    self.mitmMode = false
+                    self.ownedBySession = false
+                    self.message = nil
+                case .connected:
+                    self.isBusy = false
+                    self.message = nil
+                default:
+                    break
+                }
             }
         }
     }

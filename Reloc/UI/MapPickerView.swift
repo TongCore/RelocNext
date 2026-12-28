@@ -29,7 +29,11 @@ struct MapPickerView: View {
     @FocusState private var isSearchFocused: Bool
     @State private var cameraTarget: CLLocationCoordinate2D?
     @State private var pendingFlyToRealLocation = false
-    @State private var visibleMapRegion: MKCoordinateRegion?
+    /// Visible region is only read when a search runs, so it lives in a
+    /// reference box: as @State, every pan/zoom end (regionDidChange)
+    /// re-rendered the entire map page + bottom card for no visual change.
+    private final class VisibleRegionBox { var region: MKCoordinateRegion? }
+    @State private var visibleRegionBox = VisibleRegionBox()
     private enum ActiveMapSheet: Identifiable {
         case manualCoordinate
         case places
@@ -84,7 +88,7 @@ struct MapPickerView: View {
     }
 
     private var currentSearchRegion: MKCoordinateRegion {
-        if let region = visibleMapRegion {
+        if let region = visibleRegionBox.region {
             if viewModel.mapSource.isPureWGS84,
                viewModel.gcj02CorrectionEnabled,
                !CoordinateTransform.isOutsideChina(lat: region.center.latitude, lon: region.center.longitude) {
@@ -125,7 +129,7 @@ struct MapPickerView: View {
                         handleMapTap(coord)
                     },
                     onRegionChange: { region in
-                        visibleMapRegion = region
+                        visibleRegionBox.region = region
                     },
                     onFinishFreehandStroke: { coords in
                         RelocTheme.hapticMedium()
@@ -156,7 +160,7 @@ struct MapPickerView: View {
                         handleMapTap(coord)
                     },
                     onRegionChange: { region in
-                        visibleMapRegion = region
+                        visibleRegionBox.region = region
                     },
                     onFinishFreehandStroke: { coords in
                         RelocTheme.hapticMedium()
@@ -464,6 +468,7 @@ struct MapPickerView: View {
         .background {
             Capsule()
                 .fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                 .contentShape(Capsule())
                 .onTapGesture {
                     isSearchFocused = true
@@ -474,7 +479,6 @@ struct MapPickerView: View {
                 .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.7)
                 .allowsHitTesting(false)
         )
-        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
     }
 
     private var statusPillButton: some View {
@@ -495,11 +499,13 @@ struct MapPickerView: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 6.5)
-            .background(.regularMaterial, in: Capsule())
+            .background {
+                Capsule().fill(.regularMaterial)
+                    .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+            }
             .overlay(
                 Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7)
             )
-            .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
         }
         .buttonStyle(.plain)
     }
@@ -590,9 +596,11 @@ struct MapPickerView: View {
             }
         }
         .padding(3)
-        .background(.regularMaterial, in: Capsule())
+        .background {
+            Capsule().fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+        }
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
-        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
     }
 
     private var rightControlDock: some View {
@@ -964,6 +972,7 @@ struct MapPickerView: View {
         .background {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.14), radius: 12, y: 6)
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .onTapGesture {}
         }
@@ -972,7 +981,6 @@ struct MapPickerView: View {
                 .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7)
                 .allowsHitTesting(false)
         )
-        .shadow(color: .black.opacity(0.14), radius: 12, y: 6)
     }
 
     private func interruptedRecoveryBanner(_ record: InterruptedSessionRecord) -> some View {
@@ -1181,7 +1189,7 @@ struct MapPickerView: View {
                 }
                 .padding(10)
                 .background(RelocTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if engine.mode == .mitm && (engine.mitm.hasActiveWork || engine.mitm.phase != .idle) {
+            } else if engine.mode == .mitm && (engine.mitm.hasActiveWork || engine.mitm.phase != .idle || engine.mitm.restoringRealLocation || engine.mitm.needsRestoreRefresh) {
                 HStack(spacing: 8) {
                     Image(systemName: engine.mitm.locationConfirmed ? "checkmark.circle.fill" : "shield.lefthalf.filled")
                         .foregroundStyle(engine.mitm.locationConfirmed ? RelocTheme.emerald : RelocTheme.accent)

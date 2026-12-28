@@ -63,9 +63,9 @@ final class SpoofSession: ObservableObject {
     @Published var joystickActive = false
     @Published private(set) var events: [ProtocolEvent] = []
 
-    private var resendTimer: Timer?
-    private var healthTimer: Timer?
-    private var joystickTimer: Timer?
+    private var resendTimer: DispatchSourceTimer?
+    private var healthTimer: DispatchSourceTimer?
+    private var joystickTimer: DispatchSourceTimer?
     private var routeTask: Task<Void, Never>?
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     private var joystickVector: CGVector = .zero
@@ -117,9 +117,9 @@ final class SpoofSession: ObservableObject {
         }
         joystickActive = true
         appendEvent("虚拟摇杆启动", detail: travelMode.title)
-        joystickTimer?.invalidate()
-        joystickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tickJoystick(pairing: pairing) }
+        joystickTimer?.cancel()
+        joystickTimer = Self.makeTimer(interval: 0.25) { [weak self] in
+            self?.tickJoystick(pairing: pairing)
         }
     }
 
@@ -128,7 +128,7 @@ final class SpoofSession: ObservableObject {
     func stopJoystick() {
         joystickActive = false
         joystickVector = .zero
-        joystickTimer?.invalidate(); joystickTimer = nil
+        joystickTimer?.cancel(); joystickTimer = nil
     }
 
     func followRoute(_ coordinates: [CLLocationCoordinate2D], pairing: PairingStore, tunnel: TunnelController) {
@@ -230,30 +230,52 @@ final class SpoofSession: ObservableObject {
     }
 
     private func startResend(pairing: PairingStore) {
-        resendTimer?.invalidate()
-        resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let sim = self.simulated else { return }
-                _ = LocationEngine.set(latitude: sim.latitude, longitude: sim.longitude,
-                                       pairingPath: pairing.pairingPath, deviceIP: TunnelConfig.targetIP)
-            }
+        resendTimer?.cancel()
+        resendTimer = Self.makeTimer(interval: 8) { [weak self] in
+            guard let self, let sim = self.simulated else { return }
+            _ = LocationEngine.set(latitude: sim.latitude, longitude: sim.longitude,
+                                   pairingPath: pairing.pairingPath, deviceIP: TunnelConfig.targetIP)
         }
     }
-    private func stopResend() { resendTimer?.invalidate(); resendTimer = nil }
+    private func stopResend() { resendTimer?.cancel(); resendTimer = nil }
 
     private func startHealth(pairing: PairingStore) {
-        healthTimer?.invalidate()
-        healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let sim = self.simulated else { return }
-                if self.status.isDropped || (!LocationEngine.isSessionActive && self.isSpoofing) {
-                    self.status = .reconnecting
-                    self.apply(sim, pairing: pairing)
-                }
+        healthTimer?.cancel()
+        healthTimer = Self.makeTimer(interval: 12) { [weak self] in
+            guard let self, let sim = self.simulated else { return }
+            if self.status.isDropped || (!LocationEngine.isSessionActive && self.isSpoofing) {
+                self.status = .reconnecting
+                self.apply(sim, pairing: pairing)
             }
         }
     }
-    private func stopHealth() { healthTimer?.invalidate(); healthTimer = nil }
+    private func stopHealth() { healthTimer?.cancel(); healthTimer = nil }
+
+    /// DispatchSourceTimer on main queue: RunLoop-default Timers stall in
+    /// tracking/background modes; dispatch timers keep firing while alive.
+    private static func makeTimer(interval: TimeInterval,
+                                  handler: @escaping @MainActor () -> Void) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + interval, repeating: interval,
+                       leeway: .milliseconds(Int(interval * 100)))
+        timer.setEventHandler { MainActor.assumeIsolated { handler() } }
+        timer.resume()
+        return timer
+    }
+
+    /// Tunnel dropped externally (other VPN / Settings): reset to a clean
+    /// dropped state so reconnect works without killing the app.
+    func handleTunnelDisconnected() {
+        guard isSpoofing || joystickActive || routeTask != nil else { return }
+        routeTask?.cancel(); routeTask = nil
+        stopJoystick(); stopResend(); stopHealth()
+        isBusy = false
+        simulated = nil
+        endBackground()
+        lastError = "隧道已断开（可能切换了其他 VPN），重新连接隧道后可直接开始。"
+        status = .dropped(lastError ?? "隧道已断开")
+        appendEvent("虚拟隧道已断开", detail: "状态已重置，可重新开始", isError: true)
+    }
 
     private func beginBackground() {
         guard backgroundTask == .invalid else { return }

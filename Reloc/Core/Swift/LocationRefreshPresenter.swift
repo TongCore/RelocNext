@@ -20,8 +20,15 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     private var hostView: SampleBufferHostView?
     private var pipController: AVPictureInPictureController?
     private var possibleObserver: NSKeyValueObservation?
-    private var dismissTimer: Timer?
-    private var heartbeatTimer: Timer?
+    private var dismissTimer: DispatchSourceTimer?
+    private var heartbeatTimer: DispatchSourceTimer?
+    private var countdownDeadline: Date?
+    private var countdownCompletion: (() -> Void)?
+    private var countdownGeneration = 0
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var silentPlayer: AVAudioPlayer?
+    private var guideStartedAt: TimeInterval = 0
+    private var foregroundObserver: NSObjectProtocol?
 
     private struct RenderCacheKey: Equatable {
         let outcome: Outcome
@@ -54,12 +61,22 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        // Catch up immediately on return to foreground: recompute countdown
+        // from its wall-clock deadline instead of trusting tick counts.
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
     }
 
     func startLocationRefreshGuide(countdownSeconds: Int = 7, isDistant: Bool = false, wifiGuidance: String? = nil) {
-        dismissTimer?.invalidate()
+        dismissTimer?.cancel()
         dismissTimer = nil
+        cancelCountdown()
         stopHeartbeat()
+        guideStartedAt = CACurrentMediaTime()
+        beginGuideBackgroundTask()
 
         let clampedSecs = max(5, min(30, countdownSeconds))
         self.stepIndex = 1
@@ -90,6 +107,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             return
         }
         configureAudioSession()
+        startSilentAudio()
         enqueueCurrentFrame()
         startHeartbeat()
 
@@ -100,24 +118,134 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     private func startHeartbeat() {
         stopHeartbeat()
-        // Periodic lightweight frame refresh keeps the PiP sample-buffer pipeline alive across
-        // longer 18–30s distant cache flushes and Step 3 lock waits.
-        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.outcome == .inProgress, self.hostView != nil else { return }
-                self.enqueueCurrentFrame()
-            }
+        // DispatchSourceTimer on the main queue, not a RunLoop Timer: it keeps
+        // firing while the user is in Settings (PiP + silent audio + background
+        // task keep the process alive) and is immune to run-loop mode stalls.
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.tick() }
         }
-        RunLoop.main.add(timer, forMode: .common)
+        timer.resume()
         heartbeatTimer = timer
     }
 
     private func stopHeartbeat() {
-        heartbeatTimer?.invalidate()
+        heartbeatTimer?.cancel()
         heartbeatTimer = nil
     }
 
+    /// One heartbeat: advance the countdown from its wall-clock deadline
+    /// (so a delayed/suspended tick self-corrects instead of freezing the
+    /// displayed seconds) and push a fresh PiP frame.
+    private func tick() {
+        guard outcome == .inProgress, hostView != nil else { return }
+        if let deadline = countdownDeadline {
+            let remaining = Int(ceil(deadline.timeIntervalSinceNow))
+            if remaining <= 0 {
+                countdownDeadline = nil
+                countdownSeconds = 0
+                enqueueCurrentFrame()
+                let completion = countdownCompletion
+                countdownCompletion = nil
+                completion?()
+                return
+            }
+            if countdownSeconds != remaining {
+                countdownSeconds = remaining
+            }
+        }
+        enqueueCurrentFrame()
+    }
+
+    /// Presenter-owned countdown: deadline-based, ticked by the dispatch
+    /// heartbeat. Callers must not drive seconds with Task.sleep — a
+    /// MainActor sleep freezes while the app is backgrounded in Settings.
+    func beginCountdown(seconds: Int, step: Int = 2, headline: String, subtitle: String,
+                        onFinished: @escaping () -> Void) {
+        countdownGeneration += 1
+        let generation = countdownGeneration
+        stepIndex = step
+        self.headline = headline
+        self.subtitle = subtitle
+        outcome = .inProgress
+        countdownSeconds = max(0, seconds)
+        countdownDeadline = Date().addingTimeInterval(TimeInterval(max(0, seconds)))
+        countdownCompletion = { [weak self] in
+            guard let self, self.countdownGeneration == generation else { return }
+            onFinished()
+        }
+        beginGuideBackgroundTask()
+        if heartbeatTimer == nil { startHeartbeat() }
+        enqueueCurrentFrame()
+    }
+
+    func cancelCountdown() {
+        countdownGeneration += 1
+        countdownDeadline = nil
+        countdownCompletion = nil
+    }
+
+    private func beginGuideBackgroundTask() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "RelocNext.PiPRefreshGuide") { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.backgroundTaskID != .invalid else { return }
+                UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                self.backgroundTaskID = .invalid
+            }
+        }
+    }
+
+    private func endGuideBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
+    }
+
+    /// Silent loop under the .playback session: without actual audio the
+    /// process is suspended in Settings once Location Services go off,
+    /// freezing every timer. mixWithOthers keeps user audio untouched.
+    private func startSilentAudio() {
+        guard silentPlayer == nil, let data = Self.silentWAVData() else { return }
+        let player = try? AVAudioPlayer(data: data)
+        player?.numberOfLoops = -1
+        player?.volume = 0.001
+        player?.prepareToPlay()
+        player?.play()
+        silentPlayer = player
+    }
+
+    private func stopSilentAudio() {
+        silentPlayer?.stop()
+        silentPlayer = nil
+    }
+
+    private static func silentWAVData() -> Data? {
+        // 1s of 8kHz mono 16-bit silence, built in memory (no bundled asset).
+        let sampleRate = 8000
+        var data = Data()
+        func appendLE32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
+        func appendLE16(_ v: UInt16) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 2)) }
+        let byteCount = UInt32(sampleRate * 2)
+        data.append(Data("RIFF".utf8)); appendLE32(36 + byteCount)
+        data.append(Data("WAVEfmt ".utf8)); appendLE32(16); appendLE16(1); appendLE16(1)
+        appendLE32(UInt32(sampleRate)); appendLE32(UInt32(sampleRate * 2)); appendLE16(2); appendLE16(16)
+        data.append(Data("data".utf8)); appendLE32(byteCount)
+        data.append(Data(count: Int(byteCount)))
+        return data
+    }
+
     func updateLocationRefresh(step: Int, headline: String, subtitle: String, countdown: Int? = nil) {
+        if let countdown {
+            // Legacy callers driving seconds themselves: still arm the
+            // deadline so the heartbeat self-ticks if their task freezes.
+            if countdownCompletion == nil {
+                countdownDeadline = Date().addingTimeInterval(TimeInterval(max(0, countdown)))
+            }
+        } else {
+            cancelCountdown()
+        }
         if self.outcome == .inProgress,
            self.stepIndex == step,
            self.headline == headline,
@@ -135,6 +263,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     func finishLocationRefresh(succeeded: Bool, message: String, headline: String? = nil) {
         stopHeartbeat()
+        cancelCountdown()
         self.outcome = succeeded ? .succeeded : .failed
         self.stepIndex = succeeded ? 3 : self.stepIndex
         self.headline = headline ?? (succeeded ? L10n.tr("pip.finish.succeeded.headline") : L10n.tr("pip.finish.cancelled.headline"))
@@ -143,13 +272,13 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         self.wantsAutoStart = false
         enqueueCurrentFrame()
 
-        dismissTimer?.invalidate()
-        let dTimer = Timer(timeInterval: succeeded ? 3.5 : 2.5, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.teardown()
-            }
+        dismissTimer?.cancel()
+        let dTimer = DispatchSource.makeTimerSource(queue: .main)
+        dTimer.schedule(deadline: .now() + (succeeded ? 3.5 : 2.5), leeway: .milliseconds(100))
+        dTimer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.teardown() }
         }
-        RunLoop.main.add(dTimer, forMode: .common)
+        dTimer.resume()
         dismissTimer = dTimer
     }
 
@@ -182,9 +311,12 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     }
 
     private func cleanupControllerResources(stopActivePiP: Bool) {
-        dismissTimer?.invalidate()
+        dismissTimer?.cancel()
         dismissTimer = nil
+        cancelCountdown()
         stopHeartbeat()
+        stopSilentAudio()
+        endGuideBackgroundTask()
         wantsAutoStart = false
 
         if let pip = pipController {
@@ -394,9 +526,12 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         }
 
         frameCounter += 1
+        // Wall-clock PTS: frameCounter/30 advanced far slower than real time
+        // at heartbeat rate, which PiP treats as a stalled/paused stream.
+        let elapsed = guideStartedAt > 0 ? CACurrentMediaTime() - guideStartedAt : Double(frameCounter) / 2
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: CMTime(value: frameCounter, timescale: 30),
+            duration: CMTime(value: 1, timescale: 2),
+            presentationTimeStamp: CMTime(seconds: max(0, elapsed), preferredTimescale: 600),
             decodeTimeStamp: .invalid
         )
         var sampleBuffer: CMSampleBuffer?

@@ -32,6 +32,14 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     private var externalFeedActive = false
     private var ownManagerRunning = false
     private var pendingOneShot = false
+    /// UI publish throttle: BestForNavigation + no distance filter delivers
+    /// fixes at ~1 Hz or faster in bursts, and every `latest` write
+    /// re-renders observers (map page, logs tab). Logic consumers still get
+    /// every sample via `latestRaw` / `onTelemetryUpdate`; only the
+    /// @Published UI copy is capped at 1 Hz, with source-flag changes
+    /// (accessory/simulated) published immediately.
+    private var lastUIPublishAt: TimeInterval = 0
+    private var pendingUIFlush: DispatchWorkItem?
 
     public var isReducedAccuracy: Bool {
         (authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse)
@@ -60,8 +68,8 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
                 manager.stopUpdatingLocation()
                 ownManagerRunning = false
             }
-            isMonitoring = true
-        } else {
+            if !isMonitoring { isMonitoring = true }
+        } else if isMonitoring != ownManagerRunning {
             isMonitoring = ownManagerRunning
         }
     }
@@ -73,13 +81,40 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         let flagsChanged = latest?.isProducedByAccessory != snap.isProducedByAccessory
             || latest?.isSimulatedBySoftware != snap.isSimulatedBySoftware
         if publishToUI || latest == nil || flagsChanged {
-            latest = snap
+            publishLatestToUI(snap, force: latest == nil || flagsChanged)
         }
         onTelemetryUpdate?(snap)
     }
 
+    private func publishLatestToUI(_ snap: LiveLocationTelemetry, force: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if force || now - lastUIPublishAt >= 1.0 {
+            pendingUIFlush?.cancel()
+            pendingUIFlush = nil
+            lastUIPublishAt = now
+            if latest != snap { latest = snap }
+            return
+        }
+        // Trailing flush so the UI still lands on the newest fix within 1 s
+        // (e.g. a one-shot fly-to fix arriving right after a publish).
+        guard pendingUIFlush == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingUIFlush = nil
+            self.lastUIPublishAt = ProcessInfo.processInfo.systemUptime
+            if let raw = self.latestRaw, self.latest != raw {
+                self.latest = raw
+            }
+        }
+        pendingUIFlush = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, 1.0 - (now - lastUIPublishAt)), execute: work)
+    }
+
     /// Syncs the most recent background telemetry into `@Published latest` when returning to foreground.
     public func flushLatestToUI() {
+        pendingUIFlush?.cancel()
+        pendingUIFlush = nil
+        lastUIPublishAt = ProcessInfo.processInfo.systemUptime
         if let raw = latestRaw, latest != raw {
             latest = raw
         }
@@ -95,12 +130,11 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     }
 
     public func requestAndStart() {
-        authorizationStatus = manager.authorizationStatus
-        accuracyAuthorization = manager.accuracyAuthorization
+        syncAuthorization(status: manager.authorizationStatus, accuracy: manager.accuracyAuthorization)
         if manager.authorizationStatus == .notDetermined {
             manager.requestAlwaysAuthorization()
         }
-        isMonitoring = true
+        if !isMonitoring { isMonitoring = true }
         guard !externalFeedActive else { return }
         manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         manager.startUpdatingLocation()
@@ -110,8 +144,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     /// Gently nudges `locationd` to re-evaluate the navigation accuracy tier without dropping
     /// the active CoreLocation subscription (avoids triggering a spurious iAP2 `0xFFFC` stop).
     public func nudgeForAccessoryLock() {
-        authorizationStatus = manager.authorizationStatus
-        accuracyAuthorization = manager.accuracyAuthorization
+        syncAuthorization(status: manager.authorizationStatus, accuracy: manager.accuracyAuthorization)
         guard isMonitoring, !externalFeedActive else { return }
         manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -124,8 +157,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
 
     public func pulseForAccessoryLock(requestSingleFix: Bool = false) {
         _ = requestSingleFix
-        authorizationStatus = manager.authorizationStatus
-        accuracyAuthorization = manager.accuracyAuthorization
+        syncAuthorization(status: manager.authorizationStatus, accuracy: manager.accuracyAuthorization)
         guard !externalFeedActive else { return }
         manager.stopUpdatingLocation()
         ownManagerRunning = false
@@ -138,8 +170,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     }
 
     public func requestOneShot() {
-        authorizationStatus = manager.authorizationStatus
-        accuracyAuthorization = manager.accuracyAuthorization
+        syncAuthorization(status: manager.authorizationStatus, accuracy: manager.accuracyAuthorization)
         guard !externalFeedActive else { return }
         let status = manager.authorizationStatus
         if status == .notDetermined {
@@ -158,7 +189,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
 
     public func freshSample(at now: Date = .now, since earliest: Date = .distantPast) -> LiveLocationTelemetry? {
         guard authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse,
-              let latest, latest.timestamp >= earliest,
+              let latest = latestRaw ?? latest, latest.timestamp >= earliest,
               now.timeIntervalSince(latest.timestamp) <= 15 else { return nil }
         return latest
     }
@@ -169,7 +200,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
             manager.stopUpdatingLocation()
             ownManagerRunning = false
         }
-        if !externalFeedActive {
+        if !externalFeedActive, isMonitoring {
             isMonitoring = false
         }
     }
@@ -192,8 +223,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         let status = manager.authorizationStatus
         let accuracy = manager.accuracyAuthorization
         Task { @MainActor in
-            self.authorizationStatus = status
-            self.accuracyAuthorization = accuracy
+            self.syncAuthorization(status: status, accuracy: accuracy)
             if status == .authorizedAlways || status == .authorizedWhenInUse {
                 if self.isMonitoring, !self.externalFeedActive {
                     self.manager.startUpdatingLocation()
@@ -213,7 +243,9 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         let snap = Self.makeTelemetry(from: loc)
         Task { @MainActor in
             self.latestRaw = snap
-            self.latest = snap
+            let flagsChanged = self.latest?.isProducedByAccessory != snap.isProducedByAccessory
+                || self.latest?.isSimulatedBySoftware != snap.isSimulatedBySoftware
+            self.publishLatestToUI(snap, force: self.latest == nil || flagsChanged)
             self.onTelemetryUpdate?(snap)
         }
     }

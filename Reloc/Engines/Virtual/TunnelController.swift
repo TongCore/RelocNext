@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import NetworkExtension
+import UIKit
 
 enum TunnelKind: String, CaseIterable, Identifiable {
     case external, builtIn
@@ -19,6 +20,11 @@ final class TunnelController: ObservableObject {
     @Published var message: String?
 
     private var manager: NETunnelProviderManager?
+    private var statusObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    /// Fired when the built-in tunnel drops externally (other VPN switched
+    /// on, disconnected in Settings) so sessions can reset without restart.
+    var onExternalDisconnect: (() -> Void)?
     private static var savedKind: TunnelKind {
         let defaults = UserDefaults.standard
         if let value = defaults.string(forKey: "relocnext.tunnelKind"), let kind = TunnelKind(rawValue: value) {
@@ -29,6 +35,58 @@ final class TunnelController: ObservableObject {
 
     private var providerIdentifier: String {
         (Bundle.main.bundleIdentifier ?? "dev.relocnext.ios") + ".CatLocTunnel"
+    }
+
+    init() {
+        // Previously status was only refreshed on load/toggle: switching to
+        // another VPN left internalStatus=.connected forever, so reconnect
+        // was stuck until the app was killed. Observe system changes.
+        statusObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange, object: nil, queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in
+                guard let self else { return }
+                if let connection = note.object as? NEVPNConnection,
+                   let manager = self.manager, connection !== manager.connection {
+                    // Another VPN changed: ours may have been displaced.
+                    await self.loadStatus()
+                    self.resetIfDisconnected()
+                    return
+                }
+                self.refreshStatus()
+                self.resetIfDisconnected()
+            }
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.loadStatus()
+                self.resetIfDisconnected()
+            }
+        }
+        Task { @MainActor [weak self] in await self?.loadStatus() }
+    }
+
+    deinit {
+        if let statusObserver { NotificationCenter.default.removeObserver(statusObserver) }
+        if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+    }
+
+    private func resetIfDisconnected() {
+        guard kind == .builtIn else { return }
+        switch internalStatus {
+        case .invalid, .disconnected:
+            if isBusy { isBusy = false }
+            message = nil
+            onExternalDisconnect?()
+        case .connected:
+            if isBusy { isBusy = false }
+            message = nil
+        default:
+            break
+        }
     }
 
     var isConnected: Bool {
@@ -112,6 +170,12 @@ final class TunnelController: ObservableObject {
         message = "内置隧道需要带有网络扩展签名权限的真实 iPhone。"
         #else
         if let connection = manager?.connection, ![NEVPNStatus.invalid, .disconnected].contains(connection.status) {
+            if connection.status == .disconnecting {
+                // Observer clears state when it lands; don't stack stops.
+                message = "隧道正在断开，完成后可直接重新连接。"
+                refreshStatus()
+                return
+            }
             connection.stopVPNTunnel()
             refreshStatus()
             return

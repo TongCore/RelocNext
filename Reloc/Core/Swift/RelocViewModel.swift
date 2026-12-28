@@ -2264,8 +2264,15 @@ public final class RelocViewModel: ObservableObject {
                         || self.snapshot.lastError != snap.lastError
 
                     let nowUptime = ProcessInfo.processInfo.systemUptime
-                    let snapshotDue = nowUptime - self.lastSnapshotPublishAt >= 0.5
-                    if stateChanged || !snap.isRunning || !self.isAccessoryLocationConfirmed
+                    // Foreground: cap snapshot publishes at 2 Hz while locking
+                    // (packet counter) and 1 Hz once confirmed; every publish
+                    // re-renders the whole map page + bottom card. Background
+                    // unconfirmed still publishes immediately: confirmation
+                    // logic reads snapshot.activeSentences/packetsAcknowledged.
+                    let snapshotInterval = self.isAccessoryLocationConfirmed ? 1.0 : 0.5
+                    let snapshotDue = nowUptime - self.lastSnapshotPublishAt >= snapshotInterval
+                    if stateChanged || !snap.isRunning
+                        || (!self.isAppInForeground && !self.isAccessoryLocationConfirmed)
                         || (self.isAppInForeground && snapshotDue) {
                         self.pendingBackgroundSnapshot = nil
                         self.lastSnapshotPublishAt = nowUptime
@@ -2541,19 +2548,14 @@ public final class RelocViewModel: ObservableObject {
 
     private func startRestoreRefreshCountdown() {
         refreshCountdownTask?.cancel()
-        let countdownTotal = 7
-        refreshCountdownTask = Task { @MainActor [weak self] in
-            for remaining in stride(from: countdownTotal, through: 1, by: -1) {
-                guard !Task.isCancelled, let self, self.isRestoreRefreshGuideActive else { return }
-                LocationRefreshPresenter.shared.updateLocationRefresh(
-                    step: 2,
-                    headline: L10n.tr("pip.step2.restore.headline"),
-                    subtitle: L10n.tr("pip.step2.subtitle"),
-                    countdown: remaining
-                )
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-            guard !Task.isCancelled, let self, self.isRestoreRefreshGuideActive else { return }
+        refreshCountdownTask = nil
+        // Presenter-owned deadline countdown: Task.sleep froze in Settings.
+        LocationRefreshPresenter.shared.beginCountdown(
+            seconds: 7,
+            headline: L10n.tr("pip.step2.restore.headline"),
+            subtitle: L10n.tr("pip.step2.subtitle")
+        ) { [weak self] in
+            guard let self, self.isRestoreRefreshGuideActive else { return }
             RelocTheme.hapticMedium()
             LocationRefreshPresenter.shared.updateLocationRefresh(
                 step: 3,
@@ -2964,20 +2966,27 @@ public final class RelocViewModel: ObservableObject {
     }
 
     private func updateInjectionPhase() {
-        guard snapshot.isRunning else {
-            injectionPhase = .idle
-            LiveActivityManager.shared.end()
-            return
-        }
-        if isAccessoryLocationConfirmed {
-            injectionPhase = .activeConfirmed
-            LiveActivityManager.shared.start(placeName: selectedPlaceName)
+        // Called on every snapshot publish; only write on transition so a
+        // same-value @Published assignment doesn't add another full-page
+        // re-render (and Live Activity end() doesn't spawn a Task each time).
+        let next: InjectionPhase
+        if !snapshot.isRunning {
+            next = .idle
+        } else if isAccessoryLocationConfirmed {
+            next = .activeConfirmed
         } else if !snapshot.activeSentences.isEmpty || snapshot.packetsAcknowledged > 0 {
-            injectionPhase = .injectingPendingLock
+            next = .injectingPendingLock
         } else if snapshot.authenticated {
-            injectionPhase = .waitingSubscription
+            next = .waitingSubscription
         } else {
-            injectionPhase = .connecting
+            next = .connecting
+        }
+        guard next != injectionPhase else { return }
+        injectionPhase = next
+        if next == .activeConfirmed {
+            LiveActivityManager.shared.start(placeName: selectedPlaceName)
+        } else if next == .idle {
+            LiveActivityManager.shared.end()
         }
     }
 
@@ -3123,18 +3132,13 @@ public final class RelocViewModel: ObservableObject {
         let baseCountdown = effectiveRefreshCountdownSeconds
         let rawCountdown = baseCountdown
         let countdownTotal = max(5, min(30, rawCountdown))
-        refreshCountdownTask = Task { @MainActor [weak self] in
-            for remaining in stride(from: countdownTotal, through: 1, by: -1) {
-                guard !Task.isCancelled, let self, self.isLocationRefreshGuideActive else { return }
-                LocationRefreshPresenter.shared.updateLocationRefresh(
-                    step: 2,
-                    headline: L10n.tr("pip.step2.headline"),
-                    subtitle: L10n.tr("pip.step2.subtitle"),
-                    countdown: remaining
-                )
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-            guard !Task.isCancelled, let self, self.isLocationRefreshGuideActive else { return }
+        refreshCountdownTask = nil
+        LocationRefreshPresenter.shared.beginCountdown(
+            seconds: countdownTotal,
+            headline: L10n.tr("pip.step2.headline"),
+            subtitle: L10n.tr("pip.step2.subtitle")
+        ) { [weak self] in
+            guard let self, self.isLocationRefreshGuideActive else { return }
             RelocTheme.hapticMedium()
             LocationRefreshPresenter.shared.updateLocationRefresh(
                 step: 3,
