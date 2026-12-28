@@ -2416,8 +2416,9 @@ public final class RelocViewModel: ObservableObject {
         activeSession?.stop()
         keepAlive.stop()
         coreLocation.setExternalFeedActive(false)
-        snapshot.isRunning = false
-        snapshot.activeSentences = []
+        // Reset the whole snapshot so the ACK counter cannot keep
+        // showing (or appear to keep rising) after stopping.
+        snapshot = SessionSnapshot()
         isAccessoryLocationConfirmed = false
         consecutiveLockLossCount = 0
         resetDeadReckoningTracker()
@@ -3427,8 +3428,9 @@ public final class RelocViewModel: ObservableObject {
         activeSession?.stop()
         keepAlive.stop()
         coreLocation.setExternalFeedActive(false)
-        snapshot.isRunning = false
-        snapshot.activeSentences = []
+        // Reset the whole snapshot so the ACK counter cannot keep
+        // showing (or appear to keep rising) after stopping.
+        snapshot = SessionSnapshot()
         isAccessoryLocationConfirmed = false
         consecutiveLockLossCount = 0
         resetDeadReckoningTracker()

@@ -493,9 +493,9 @@ public final class AccessoryLocationSession {
             return
         }
 
-        // Give `runOnSocket` up to 0.9s to flush degraded/void NMEA and an iAP2 RST control packet
+        // Give `runOnSocket` up to 0.35s to flush degraded/void NMEA and an iAP2 RST control packet
         // so iOS immediately detaches the external GPS accessory, then force-close as a failsafe.
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.9) { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
             let sameRunAndCancelled = (self.runGeneration == stopGeneration && self.cancelled)
