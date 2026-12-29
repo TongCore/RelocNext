@@ -11,7 +11,7 @@
       "bundleIdentifier": "dev.relocnext.ios",
       "category": "utilities",
       "developerName": "Tong · 微信 CintaLt",
-      "iconURL": "https://raw.githubusercontent.com/xiaotong123520/RelocNext/main/docs/icon.png",
+      "iconURL": "https://raw.githubusercontent.com/TongCore/RelocNext/main/docs/icon.png",
       "localizedDescription": "Reloc creates a local virtual accessory endpoint on your iPhone/iPad and streams NMEA-0183 GPS sentences to iOS: fixed locations, trajectory routes, joystick free-roam, favorites, map-link paste, and a PiP Location Services refresh guide. Requires valid MFi-v3 credentials (importable in Settings > MFi Credentials) for accessory authentication. For development and testing only. iOS 27.4+ is not supported (system hard-blocks the virtual accessory transport).",
       "name": "Reloc",
       "subtitle": "Virtual accessory GPS location simulation",
@@ -20,7 +20,7 @@
         {
           "buildVersion": "15",
           "date": "2026-12-25T00:00:00Z",
-          "downloadURL": "https://github.com/xiaotong123520/RelocNext/releases/latest/download/Reloc-unsigned.ipa",
+          "downloadURL": "https://github.com/TongCore/RelocNext/releases/latest/download/Reloc-unsigned.ipa",
           "localizedDescription": "Merges Reukix/Reloc + copymuse/iReloc features: high-authority NMEA, smooth stationary drift, no-void soft reconnect, WhenInUse background guard, BD-09 + smart paste, search history, ireloc://relocnext:// schemes, iOS 27.4 incompatibility notice. Requires imported MFi-v3 credentials.",
           "minOSVersion": "16.0",
           "size": 0,
@@ -29,15 +29,15 @@
       ]
     }
   ],
-  "description": "SideStore / AltStore source for RelocNext (xiaotong123520/RelocNext, AGPL-3.0). iOS 16.0-27.3.1 only; iOS 27.4+ unsupported.",
+  "description": "SideStore / AltStore source for RelocNext (TongCore/RelocNext, AGPL-3.0). iOS 16.0-27.3.1 only; iOS 27.4+ unsupported.",
   "featuredApps": [
     "dev.relocnext.ios"
   ],
-  "iconURL": "https://raw.githubusercontent.com/xiaotong123520/RelocNext/main/docs/icon.png",
+  "iconURL": "https://raw.githubusercontent.com/TongCore/RelocNext/main/docs/icon.png",
   "identifier": "dev.relocnext.ios.source",
   "name": "RelocNext",
   "news": [],
   "subtitle": "On-device virtual accessory location simulation for iPhone & iPad",
   "tintColor": "#0A84FF",
-  "website": "https://github.com/xiaotong123520/RelocNext"
+  "website": "https://github.com/TongCore/RelocNext"
 }

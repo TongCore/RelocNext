@@ -1,6 +1,6 @@
 # Fork 借鉴记录（AGPL-3.0）
 
-作者 Tong · 微信 CintaLt。上游 Reukix/Reloc 已停更，保留上游开源出处。本 fork RelocNext（xiaotong123520/RelocNext）参考了其他开源 fork 的功能与优化思路，代码为本仓库自写实现，遵循 AGPL-3.0。以下逐项注明来源与合入状态。
+作者 Tong · 微信 CintaLt。上游 Reukix/Reloc 已停更，保留上游开源出处。本 fork RelocNext（TongCore/RelocNext）参考了其他开源 fork 的功能与优化思路，代码为本仓库自写实现，遵循 AGPL-3.0。以下逐项注明来源与合入状态。
 
 ## hankinsus/MFi-v3
 
@@ -24,7 +24,7 @@
 
 已合入：
 
-- 应用内手动检查更新：设置「关于」区按钮调用 GitHub Releases API（xiaotong123520/RelocNext），比较版本号并可打开 Release 页面；无 Release 时明确提示
+- 应用内手动检查更新：设置「关于」区按钮调用 GitHub Releases API（TongCore/RelocNext），比较版本号并可打开 Release 页面；无 Release 时明确提示
 - 全球搜索增加 Photon 源：与 Nominatim 并发查询、合并去重（`GlobalPlaceSearch`）
 - PiP 设置路径提示：设置「关于」区注明「设置 > 通用 > 画中画 > 自动开启画中画」（此前无此提示，本次新增）
 

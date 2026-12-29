@@ -72,7 +72,7 @@ struct TicketFeedbackView: View {
                     all.insert(ticket, at: 0)
                     ticketsData = (try? JSONEncoder().encode(all)) ?? Data()
                     let body = "**分类**：\(ticket.category)\n\n\(ticket.detail)\n\n**联系方式**：\(ticket.contact)"
-                    var components = URLComponents(string: "https://github.com/xiaotong123520/RelocNext/issues/new")!
+                    var components = URLComponents(string: "https://github.com/TongCore/RelocNext/issues/new")!
                     components.queryItems = [
                         URLQueryItem(name: "title", value: "[\(ticket.category)] \(ticket.title)"),
                         URLQueryItem(name: "body", value: body)

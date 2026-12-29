@@ -181,7 +181,7 @@ public enum UpdateCheckResult: Equatable, Sendable {
 /// Manual update check against the GitHub Releases API of this fork.
 /// No automatic/background checking; only runs when the user taps the button.
 public enum UpdateChecker {
-    public static let repositoryOwner = "xiaotong123520"
+    public static let repositoryOwner = "TongCore"
     public static let repositoryName = "RelocNext"
 
     public static var currentVersion: String {
