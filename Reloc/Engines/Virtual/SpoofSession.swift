@@ -69,6 +69,8 @@ final class SpoofSession: ObservableObject {
     private var routeTask: Task<Void, Never>?
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     private var joystickVector: CGVector = .zero
+    private var applyInFlight = false
+    private var pendingApply: (CLLocationCoordinate2D, PairingStore)?
 
     /// 当前生效速度：自定义配速优先，摇杆/路线每步实时读，改配速立即变速。
     var currentSpeedMps: Double { customSpeedMps ?? travelMode.baseSpeed }
@@ -87,22 +89,21 @@ final class SpoofSession: ObservableObject {
     func stop() -> Bool {
         routeTask?.cancel(); routeTask = nil
         stopJoystick(); stopResend(); stopHealth()
-        isBusy = true
-        let result: Result<Void, LocationEngineError> = LocationEngine.isSessionActive ? LocationEngine.clear() : .success(())
-        isBusy = false
+        pendingApply = nil
         simulated = nil
         endBackground()
-        switch result {
-        case .success:
-            status = .idle
-            appendEvent("停止虚拟定位", detail: "")
-            return true
-        case .failure(let error):
-            lastError = error.localizedDescription
-            status = .dropped(error.localizedDescription)
-            postDropNotification(error.localizedDescription)
-            return false
+        status = .idle
+        appendEvent("停止虚拟定位", detail: "")
+        // Clear on the engine queue; a hung handshake must not freeze UI.
+        Task {
+            if await LocationEngine.isSessionActiveAsync() {
+                if case .failure(let error) = await LocationEngine.clearAsync() {
+                    self.lastError = error.localizedDescription
+                    self.appendEvent("恢复系统定位失败", detail: error.localizedDescription, isError: true)
+                }
+            }
         }
+        return true
     }
 
     func startJoystick(pairing: PairingStore, tunnel: TunnelController) {
@@ -112,9 +113,17 @@ final class SpoofSession: ObservableObject {
             return
         }
         if simulated == nil {
-            apply(start, pairing: pairing)
-            guard simulated != nil else { return }
+            Task {
+                await self.applyAsync(start, pairing: pairing)
+                guard self.simulated != nil else { return }
+                self.beginJoystick(pairing: pairing)
+            }
+            return
         }
+        beginJoystick(pairing: pairing)
+    }
+
+    private func beginJoystick(pairing: PairingStore) {
         joystickActive = true
         appendEvent("虚拟摇杆启动", detail: travelMode.title)
         joystickTimer?.cancel()
@@ -140,7 +149,7 @@ final class SpoofSession: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             defer { if !Task.isCancelled { self.routeTask = nil } }
             var previous = coordinates[0]
-            self.apply(previous, pairing: pairing)
+            await self.applyAsync(previous, pairing: pairing)
             guard self.simulated != nil else { return }
             for next in coordinates.dropFirst() {
                 if Task.isCancelled { break }
@@ -157,7 +166,7 @@ final class SpoofSession: ObservableObject {
                         longitude: previous.longitude + (next.longitude - previous.longitude) * t)
                     try? await Task.sleep(nanoseconds: UInt64(stepMeters / speed * 1_000_000_000))
                     guard !Task.isCancelled else { return }
-                    self.apply(coord, pairing: pairing)
+                    await self.applyAsync(coord, pairing: pairing)
                 }
                 previous = next
             }
@@ -191,9 +200,32 @@ final class SpoofSession: ObservableObject {
     }
 
     private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore) {
+        if applyInFlight {
+            // Coalesce joystick/route steps while a handshake is running;
+            // only the latest coordinate matters.
+            pendingApply = (coordinate, pairing)
+            return
+        }
+        Task { await self.applyAsync(coordinate, pairing: pairing) }
+    }
+
+    @discardableResult
+    private func applyAsync(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore) async -> Bool {
+        if applyInFlight {
+            pendingApply = (coordinate, pairing)
+            return simulated != nil
+        }
+        applyInFlight = true
+        defer {
+            applyInFlight = false
+            if let pending = pendingApply {
+                pendingApply = nil
+                Task { await self.applyAsync(pending.0, pairing: pending.1) }
+            }
+        }
         if status == .idle || status.isDropped { status = .connecting }
         isBusy = true
-        let result = LocationEngine.set(
+        let result = await LocationEngine.setAsync(
             latitude: coordinate.latitude, longitude: coordinate.longitude,
             pairingPath: pairing.pairingPath, deviceIP: TunnelConfig.targetIP)
         isBusy = false
@@ -208,6 +240,7 @@ final class SpoofSession: ObservableObject {
             beginBackground()
             startResend(pairing: pairing)
             startHealth(pairing: pairing)
+            return true
         case .failure(let error):
             lastError = error.localizedDescription
             if simulated != nil {
@@ -216,6 +249,7 @@ final class SpoofSession: ObservableObject {
             } else {
                 status = .idle
             }
+            return false
         }
     }
 
@@ -234,9 +268,11 @@ final class SpoofSession: ObservableObject {
     private func startResend(pairing: PairingStore) {
         resendTimer?.cancel()
         resendTimer = Self.makeTimer(interval: 8) { [weak self] in
-            guard let self, let sim = self.simulated else { return }
-            _ = LocationEngine.set(latitude: sim.latitude, longitude: sim.longitude,
-                                   pairingPath: pairing.pairingPath, deviceIP: TunnelConfig.targetIP)
+            guard let self, let sim = self.simulated, !self.applyInFlight else { return }
+            Task {
+                _ = await LocationEngine.setAsync(latitude: sim.latitude, longitude: sim.longitude,
+                                                  pairingPath: pairing.pairingPath, deviceIP: TunnelConfig.targetIP)
+            }
         }
     }
     private func stopResend() { resendTimer?.cancel(); resendTimer = nil }
@@ -245,9 +281,16 @@ final class SpoofSession: ObservableObject {
         healthTimer?.cancel()
         healthTimer = Self.makeTimer(interval: 12) { [weak self] in
             guard let self, let sim = self.simulated else { return }
-            if self.status.isDropped || (!LocationEngine.isSessionActive && self.isSpoofing) {
+            if self.status.isDropped {
                 self.status = .reconnecting
                 self.apply(sim, pairing: pairing)
+            } else if self.isSpoofing {
+                Task {
+                    if await !LocationEngine.isSessionActiveAsync(), self.isSpoofing, !self.applyInFlight {
+                        self.status = .reconnecting
+                        self.apply(sim, pairing: pairing)
+                    }
+                }
             }
         }
     }

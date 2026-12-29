@@ -54,6 +54,16 @@ enum LocationEngine {
     static func clear() -> Result<Void, LocationEngineError> {
         .failure(.requiresDevice)
     }
+
+    static func setAsync(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) async -> Result<Void, LocationEngineError> {
+        .failure(.requiresDevice)
+    }
+
+    static func clearAsync() async -> Result<Void, LocationEngineError> {
+        .failure(.requiresDevice)
+    }
+
+    static func isSessionActiveAsync() async -> Bool { false }
 }
 #else
 enum LocationEngine {
@@ -91,6 +101,34 @@ enum LocationEngine {
             result = code == ok ? .success(()) : .failure(.from(code: code))
         }
         return result
+    }
+
+    /// Async variants: the handshake inside setLocked/clearLocked can take
+    /// seconds (or hang when the tunnel peer does not answer). Callers on
+    /// the main actor must never queue.sync on it — that froze the UI
+    /// until the watchdog killed the app.
+    static func setAsync(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) async -> Result<Void, LocationEngineError> {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let code = setLocked(latitude: latitude, longitude: longitude, pairingPath: pairingPath, deviceIP: deviceIP)
+                continuation.resume(returning: code == ok ? .success(()) : .failure(.from(code: code)))
+            }
+        }
+    }
+
+    static func clearAsync() async -> Result<Void, LocationEngineError> {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let code = clearLocked()
+                continuation.resume(returning: code == ok ? .success(()) : .failure(.from(code: code)))
+            }
+        }
+    }
+
+    static func isSessionActiveAsync() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: locationSimulation != nil) }
+        }
     }
 
     private static func cleanup() {

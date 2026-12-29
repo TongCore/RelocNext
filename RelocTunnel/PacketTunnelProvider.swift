@@ -21,6 +21,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     var tunnelIfaceIP: String = TunnelConstants.defaultIfaceIP
     var tunnelPeerIP: String = TunnelConstants.defaultPeerIP
 
+    private var packetsStopped = false
     private var mitmTarget: MitmTarget?
     private var mitmProxyRunning = false
     private var mitmLogPath: String {
@@ -131,6 +132,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        packetsStopped = true
         tunnelLog("隧道停止，原因 \(reason.rawValue)")
         if mitmProxyRunning {
             wloc_mitm_stop()
@@ -185,22 +187,51 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     func setPackets() {
+        guard !packetsStopped else { return }
         packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self else { return }
-            var modified = packets
-
-            for i in modified.indices where protocols[i].int32Value == AF_INET && modified[i].count >= 20 {
-                modified[i].withUnsafeMutableBytes { bytes in
-                    guard let ptr = bytes.baseAddress?.assumingMemoryBound(to: UInt32.self) else { return }
+            guard let self, !self.packetsStopped else { return }
+            // Loopback echo is only for traffic addressed to the peer.
+            // Echoing everything (DNS/proxy traffic that lands in the
+            // tunnel when the shared configuration carries MITM settings)
+            // feeds packets back into the tunnel and spins the extension.
+            let peer = Self.ipv4Word(CIDREndpoint(self.tunnelPeerIP, defaultPrefix: 32).ip)
+            var modified: [Data] = []
+            var modifiedProtocols: [NSNumber] = []
+            for i in packets.indices where protocols[i].int32Value == AF_INET && packets[i].count >= 20 {
+                var packet = packets[i]
+                let echoed = packet.withUnsafeMutableBytes { bytes -> Bool in
+                    guard let ptr = bytes.baseAddress?.assumingMemoryBound(to: UInt32.self) else { return false }
+                    guard peer == nil || ptr[4] == peer else { return false }
                     let src = ptr[3]
                     let dst = ptr[4]
                     ptr[3] = dst
                     ptr[4] = src
+                    return true
+                }
+                if echoed {
+                    modified.append(packet)
+                    modifiedProtocols.append(protocols[i])
                 }
             }
 
-            self.packetFlow.writePackets(modified, withProtocols: protocols)
+            if !modified.isEmpty {
+                self.packetFlow.writePackets(modified, withProtocols: modifiedProtocols)
+            }
             self.setPackets()
+        }
+    }
+
+    /// IPv4 address as the raw UInt32 word it occupies in a packet header.
+    private static func ipv4Word(_ ip: String) -> UInt32? {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        var bytes: [UInt8] = []
+        for part in parts {
+            guard let value = UInt8(part) else { return nil }
+            bytes.append(value)
+        }
+        return bytes.withUnsafeBufferPointer { buffer in
+            buffer.baseAddress!.withMemoryRebound(to: UInt32.self, capacity: 1) { $0.pointee }
         }
     }
 }

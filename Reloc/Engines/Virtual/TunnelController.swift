@@ -33,8 +33,27 @@ final class TunnelController: ObservableObject {
         return .builtIn
     }
 
+    /// The tunnel extension is shared with MITM. Read its real bundle id
+    /// from the embedded appex (same as MitmTunnelController): deriving it
+    /// from Bundle.main breaks when a signer rewrites the main app id but
+    /// not the extension, owns() then never matches the existing manager
+    /// and toggle() creates a second VPN configuration for the same
+    /// provider, which the MITM side later stops/removes as a duplicate.
     private var providerIdentifier: String {
-        (Bundle.main.bundleIdentifier ?? "dev.relocnext.ios") + ".CatLocTunnel"
+        if let plugins = Bundle.main.builtInPlugInsURL,
+           let contents = try? FileManager.default.contentsOfDirectory(
+               at: plugins, includingPropertiesForKeys: nil
+           ),
+           let identifier = contents
+               .first(where: {
+                   $0.lastPathComponent.hasPrefix("RelocTunnel")
+                       || $0.lastPathComponent.hasPrefix("CatLocTunnel")
+               })
+               .flatMap(Bundle.init(url:))?
+               .bundleIdentifier {
+            return identifier
+        }
+        return (Bundle.main.bundleIdentifier ?? "dev.relocnext.ios") + ".CatLocTunnel"
     }
 
     init() {
@@ -74,13 +93,23 @@ final class TunnelController: ObservableObject {
         if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
     }
 
+    private var lastKnownStatus: NEVPNStatus = .invalid
+
     private func resetIfDisconnected() {
         guard kind == .builtIn else { return }
+        let previous = lastKnownStatus
+        lastKnownStatus = internalStatus
         switch internalStatus {
         case .invalid, .disconnected:
-            if isBusy { isBusy = false }
-            message = nil
-            onExternalDisconnect?()
+            // Only a real drop counts. Firing on every disconnected
+            // notification cleared isBusy mid-toggle (re-enabling the
+            // connect button while save/start was still in flight) and
+            // reset the virtual session over and over.
+            let wasActive: Bool = [.connected, .connecting, .reasserting].contains(previous)
+            if wasActive && !isBusy {
+                message = nil
+                onExternalDisconnect?()
+            }
         case .connected:
             if isBusy { isBusy = false }
             message = nil
@@ -145,21 +174,32 @@ final class TunnelController: ObservableObject {
         return true
     }
 
+    private var loadInFlight = false
+
     func loadStatus() async {
-        guard !isBusy else { return }
+        // Status notifications can arrive faster than the XPC round trip;
+        // coalesce instead of stacking unbounded load tasks.
+        guard !isBusy, !loadInFlight else { return }
+        loadInFlight = true
+        defer { loadInFlight = false }
         #if !targetEnvironment(simulator)
         if let managers = try? await NETunnelProviderManager.loadAllFromPreferences(), !isBusy {
-            manager = managers.first(where: owns)
+            let matching = managers.filter(owns)
+            manager = matching.first {
+                [.connected, .connecting, .reasserting].contains($0.connection.status)
+            } ?? matching.first
         }
         #endif
         refreshStatus()
     }
 
     func refreshStatus() {
-        internalStatus = manager?.connection.status ?? .invalid
+        let status = manager?.connection.status ?? .invalid
+        if internalStatus != status { internalStatus = status }
         #if !targetEnvironment(simulator)
         let internalTunnelActive = ![NEVPNStatus.invalid, .disconnected].contains(internalStatus)
-        externalRoute = !internalTunnelActive && ExternalTunnelRoute.isConnected
+        let route = !internalTunnelActive && ExternalTunnelRoute.isConnected
+        if externalRoute != route { externalRoute = route }
         #endif
     }
 
@@ -186,19 +226,48 @@ final class TunnelController: ObservableObject {
             isBusy = false
             refreshStatus()
         }
+        DiagnosticLog.shared.log("隧道", "虚拟隧道开始连接")
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            let saved = managers.first(where: owns) ?? NETunnelProviderManager()
-            if [NEVPNStatus.connected, .connecting, .reasserting].contains(saved.connection.status) {
-                manager = saved
+            let matching = managers.filter(owns)
+            // One provider, one configuration: adopt the active manager if
+            // MITM (or an earlier tap) already started the shared tunnel,
+            // and drop inactive duplicates instead of stacking a second
+            // VPN config that fights the first.
+            if let active = matching.first(where: {
+                [NEVPNStatus.connected, .connecting, .reasserting].contains($0.connection.status)
+            }) {
+                manager = active
+                DiagnosticLog.shared.log("隧道", "虚拟隧道复用已连接的共享隧道")
                 return
+            }
+            // The shared extension can only run one configuration: stop an
+            // active MITM tunnel first and let it settle, instead of
+            // letting the system yank it mid-start.
+            for other in managers where !owns(other) {
+                let proto = other.protocolConfiguration as? NETunnelProviderProtocol
+                guard proto?.providerBundleIdentifier == providerIdentifier,
+                      [.connected, .connecting, .reasserting].contains(other.connection.status)
+                else { continue }
+                other.connection.stopVPNTunnel()
+                for _ in 0..<15 where other.connection.status != .disconnected {
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
+            let saved = matching.first ?? NETunnelProviderManager()
+            for duplicate in matching where duplicate !== saved {
+                try? await duplicate.removeFromPreferences()
             }
             let configuration = NETunnelProviderProtocol()
             configuration.providerBundleIdentifier = providerIdentifier
             configuration.serverAddress = address
             configuration.providerConfiguration = [
                 "TunnelIfaceIP": "10.7.1.1/32",
-                "TunnelPeerIP": address + "/32"
+                "TunnelPeerIP": address + "/32",
+                // Virtual and MITM share one tunnel extension; the mode
+                // key keeps each controller on its own VPN configuration
+                // instead of overwriting the other's on every start.
+                "RelocTunnelMode": "virtual"
             ]
             saved.protocolConfiguration = configuration
             saved.localizedDescription = "RelocNext 本机隧道"
@@ -207,13 +276,20 @@ final class TunnelController: ObservableObject {
             try await saved.loadFromPreferences()
             manager = saved
             try saved.connection.startVPNTunnel()
+            DiagnosticLog.shared.log("隧道", "虚拟隧道已请求启动")
         } catch {
             message = "内置隧道启动失败：\(error.localizedDescription)"
+            DiagnosticLog.shared.log("隧道", "虚拟隧道启动失败：\(error.localizedDescription)")
         }
         #endif
     }
 
     private func owns(_ candidate: NETunnelProviderManager) -> Bool {
-        (candidate.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerIdentifier
+        guard let proto = candidate.protocolConfiguration as? NETunnelProviderProtocol,
+              proto.providerBundleIdentifier == providerIdentifier else { return false }
+        // Legacy configurations have no mode key; treat them as virtual
+        // so MITM creates its own instead of fighting over this one.
+        let mode = proto.providerConfiguration?["RelocTunnelMode"] as? String
+        return mode == nil || mode == "virtual"
     }
 }

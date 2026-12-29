@@ -122,7 +122,11 @@ final class MitmTunnelController: ObservableObject {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             let matching = managers.filter { candidate in
                 let proto = candidate.protocolConfiguration as? NETunnelProviderProtocol
+                // Only MITM-mode configurations are ours; the virtual
+                // tunnel uses the same provider under its own config and
+                // must never be adopted or deleted as a "duplicate" here.
                 return proto?.providerBundleIdentifier == Self.bundledProviderIdentifier
+                    && (proto?.providerConfiguration?["RelocTunnelMode"] as? String) == "mitm"
             }
             let kept: NETunnelProviderManager?
             if matching.count > 1 {
@@ -334,6 +338,7 @@ final class MitmTunnelController: ObservableObject {
             MitmTunnelConfiguration.ifaceIPKey: interfaceAddress,
             MitmTunnelConfiguration.peerIPKey: peerAddress,
             MitmTunnelConfiguration.mitmEnabledKey: "1",
+            "RelocTunnelMode": "mitm",
             MitmTunnelConfiguration.targetKey: MitmTunnelConfiguration.encodeTarget(target)
         ]
         manager.protocolConfiguration = proto
