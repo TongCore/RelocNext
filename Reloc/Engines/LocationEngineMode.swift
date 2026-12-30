@@ -104,11 +104,14 @@ final class EngineModeCoordinator: ObservableObject {
         switch mode {
         case .accessory:
             vm.start(mode: .send)
+            LiveActivityManager.shared.start(placeName: vm.selectedPlaceName)
         case .mitm:
             startMitmAfterClearingVirtualTunnel(placeName: vm.selectedPlaceName, target: vm.inspectedLocation)
         case .virtual:
             virtual.teleport(to: CLLocationCoordinate2D(latitude: vm.inspectedLocation.latitude, longitude: vm.inspectedLocation.longitude), pairing: pairing, tunnel: tunnel)
-            if virtual.isSpoofing { LiveActivityManager.shared.start(placeName: vm.selectedPlaceName) }
+            if virtual.isSpoofing {
+                LiveActivityManager.shared.start(placeName: vm.selectedPlaceName)
+            }
         }
     }
 
