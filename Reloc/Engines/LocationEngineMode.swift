@@ -4,7 +4,6 @@ import Foundation
 import SwiftUI
 
 /// 三合一模式：外设 / MITM / 虚拟。
-/// 页面仍是 Reloc 的 MapPickerView，选点共用 RelocViewModel。
 enum LocationEngineMode: String, CaseIterable, Identifiable {
     case accessory
     case mitm
@@ -35,23 +34,16 @@ final class EngineModeCoordinator: ObservableObject {
     static let shared = EngineModeCoordinator()
 
     @AppStorage(LocationEngineMode.storageKey) var mode: LocationEngineMode = .accessory
-    /// 自定义配速（秒/公里），0 = 使用速度档预设。
     @AppStorage("relocnext.customPaceSecondsPerKm") var customPaceSecondsPerKm: Double = 0
     let mitm = MitmSessionCoordinator.shared
     let virtual = SpoofSession.shared
     let pairing = PairingStore()
     let tunnel = TunnelController()
     private var cancellables: Set<AnyCancellable> = []
+    private var mitmStartTask: Task<Void, Never>?
 
     private init() {
-        // RelocViewModel is deliberately NOT forwarded: MapPickerView and
-        // ConfigurationView already observe it directly, so forwarding it here
-        // invalidated the whole map page a second time on every VM publish
-        // (snapshot/progress/events at 2-4 Hz while running).
-        // Forward only the publishers the UI actually reads. Forwarding each
-        // engine's objectWillChange meant virtual route/joystick steps
-        // (simulated/pin writes several times a second) and MITM event
-        // appends re-rendered the whole map page + settings tab.
+        // Do NOT forward mitm.$events / virtual.$events — every append re-rendered the map (MITM jank/memory).
         let uiPublishers: [AnyPublisher<Void, Never>] = [
             mitm.$phase.map { _ in () }.eraseToAnyPublisher(),
             mitm.$isActive.map { _ in () }.eraseToAnyPublisher(),
@@ -61,7 +53,6 @@ final class EngineModeCoordinator: ObservableObject {
             mitm.$needsRestoreRefresh.map { _ in () }.eraseToAnyPublisher(),
             mitm.$message.map { _ in () }.eraseToAnyPublisher(),
             mitm.$successAlertTitle.map { _ in () }.eraseToAnyPublisher(),
-            mitm.$events.map { _ in () }.eraseToAnyPublisher(),
             mitm.tunnel.$status.map { _ in () }.eraseToAnyPublisher(),
             mitm.tunnel.$isBusy.map { _ in () }.eraseToAnyPublisher(),
             mitm.tunnel.$message.map { _ in () }.eraseToAnyPublisher(),
@@ -71,7 +62,6 @@ final class EngineModeCoordinator: ObservableObject {
             virtual.$lastError.map { _ in () }.eraseToAnyPublisher(),
             virtual.$travelMode.map { _ in () }.eraseToAnyPublisher(),
             virtual.$customSpeedMps.map { _ in () }.eraseToAnyPublisher(),
-            virtual.$events.map { _ in () }.eraseToAnyPublisher(),
             pairing.$hasPairingFile.map { _ in () }.eraseToAnyPublisher(),
             tunnel.$kind.map { _ in () }.eraseToAnyPublisher(),
             tunnel.$address.map { _ in () }.eraseToAnyPublisher(),
@@ -83,7 +73,6 @@ final class EngineModeCoordinator: ObservableObject {
         for publisher in uiPublishers {
             publisher.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         }
-        // 恢复上次保存的自定义配速到虚拟引擎（外设速度已由 RelocViewModel 持久化）。
         if customPaceSecondsPerKm > 0 {
             virtual.customSpeedMps = 1000.0 / customPaceSecondsPerKm
         }
@@ -96,6 +85,7 @@ final class EngineModeCoordinator: ObservableObject {
         let vm = RelocViewModel.shared
         return vm.snapshot.isRunning || vm.isRouteSessionActive || vm.isJoystickSessionActive
             || mitm.hasActiveWork || virtual.hasActiveWork
+            || mitmStartTask != nil
     }
 
     func requestMode(_ target: LocationEngineMode) {
@@ -115,12 +105,35 @@ final class EngineModeCoordinator: ObservableObject {
         case .accessory:
             vm.start(mode: .send)
         case .mitm:
-            mitm.start(target: vm.inspectedLocation, name: vm.selectedPlaceName)
-            LiveActivityManager.shared.start(placeName: vm.selectedPlaceName)
+            startMitmAfterClearingVirtualTunnel(placeName: vm.selectedPlaceName, target: vm.inspectedLocation)
         case .virtual:
             virtual.teleport(to: CLLocationCoordinate2D(latitude: vm.inspectedLocation.latitude, longitude: vm.inspectedLocation.longitude), pairing: pairing, tunnel: tunnel)
             if virtual.isSpoofing { LiveActivityManager.shared.start(placeName: vm.selectedPlaceName) }
         }
+    }
+
+    private func startMitmAfterClearingVirtualTunnel(placeName: String, target: TargetLocation) {
+        mitmStartTask?.cancel()
+        mitmStartTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.mitmStartTask = nil
+                self.objectWillChange.send()
+            }
+            if self.tunnel.isConnected || self.tunnel.isBusy {
+                DiagnosticLog.shared.log("模式", "MITM 启动前断开内置隧道")
+                await self.tunnel.toggle()
+                for _ in 0..<20 {
+                    if Task.isCancelled { return }
+                    await self.tunnel.loadStatus()
+                    if !self.tunnel.isConnected && !self.tunnel.isBusy { break }
+                    try? await Task.sleep(for: .milliseconds(150))
+                }
+            }
+            if Task.isCancelled { return }
+            self.mitm.start(target: target, name: placeName)
+        }
+        objectWillChange.send()
     }
 
     func updateSelected() {
@@ -134,10 +147,8 @@ final class EngineModeCoordinator: ObservableObject {
     }
 
     func stopCurrent() {
-        // Stop whatever is actually running, not only the selected mode:
-        // route/joystick sessions drive the accessory engine directly, so
-        // when the persisted mode was MITM/virtual the stop button stopped
-        // an idle engine and the waiting route session kept running.
+        mitmStartTask?.cancel()
+        mitmStartTask = nil
         let vm = RelocViewModel.shared
         DiagnosticLog.shared.log(
             "模式",
@@ -157,25 +168,17 @@ final class EngineModeCoordinator: ObservableObject {
             stoppedAny = true
         }
         if !stoppedAny {
-            // Nothing flagged active (e.g. MITM restore-confirmation limbo):
-            // keep the old force-reset behaviour for the selected mode.
             switch mode {
-            case .accessory:
-                vm.stopAndRestore()
-            case .mitm:
-                mitm.stop()
-            case .virtual:
-                virtual.stop()
+            case .accessory: vm.stopAndRestore()
+            case .mitm: mitm.stop()
+            case .virtual: virtual.stop()
             }
         }
         LiveActivityManager.shared.end()
-        // The coordinator does not forward RelocViewModel, so nudge
-        // coordinator observers (mode picker enable state) explicitly.
         objectWillChange.send()
     }
 }
 
-/// 模式切换条：放底部卡片内，运行中禁用。
 struct EngineModePicker: View {
     @ObservedObject var coordinator: EngineModeCoordinator
 
@@ -190,9 +193,7 @@ struct EngineModePicker: View {
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 30)
                         .background(
-                            coordinator.mode == mode
-                                ? RelocTheme.accent.opacity(0.18)
-                                : Color.clear,
+                            coordinator.mode == mode ? RelocTheme.accent.opacity(0.18) : Color.clear,
                             in: Capsule()
                         )
                         .foregroundStyle(coordinator.mode == mode ? RelocTheme.accent : .secondary)
@@ -207,12 +208,8 @@ struct EngineModePicker: View {
     }
 }
 
-// MARK: - 底部卡：四状态牌 / 速度档 / 事件列表
-
 extension EngineModeCoordinator {
-    /// 外设：系统回读 isProducedByAccessory，无回读为未知。
     var accessoryBadge: Bool? { RelocViewModel.shared.coreLocation.latest?.isProducedByAccessory }
-    /// 虚拟：引擎运行中 true，未运行 false，连接/重连中未知。
     var virtualBadge: Bool? {
         switch virtual.status {
         case .active: return true
@@ -220,12 +217,10 @@ extension EngineModeCoordinator {
         case .connecting, .reconnecting: return nil
         }
     }
-    /// MITM：系统已采用 true，未启动 false，已启动待确认未知。
     var mitmBadge: Bool? {
         if mitm.locationConfirmed { return true }
         return mitm.hasActiveWork ? nil : false
     }
-    /// 隧道：虚拟隧道或 MITM 隧道任一已连接 true，切换中未知。
     var tunnelBadge: Bool? {
         if tunnel.isConnected || mitm.tunnel.isConnected { return true }
         return (tunnel.isBusy || mitm.tunnel.isBusy) ? nil : false
@@ -233,14 +228,11 @@ extension EngineModeCoordinator {
 
     var speedPreset: RouteTransportPreset { RelocViewModel.shared.routePreset }
 
-    /// 速度档一处选、三处生效：外设路线 preset+摇杆速度、虚拟 travelMode（摇杆/路线实时读）。
-    /// 选预设即清除自定义配速。
     func setSpeedPreset(_ preset: RouteTransportPreset) {
         customPaceSecondsPerKm = 0
         virtual.customSpeedMps = nil
         let vm = RelocViewModel.shared
         vm.routePreset = preset
-        // 同档重选时 routePreset 的 didSet 不重置速度，这里显式写回预设速度。
         vm.routeSpeedMps = preset.defaultSpeedMps
         vm.joystickSpeedMps = preset.defaultSpeedMps
         switch preset {
@@ -252,7 +244,6 @@ extension EngineModeCoordinator {
         objectWillChange.send()
     }
 
-    /// 当前生效配速（秒/公里）：自定义优先，否则按外设路线实际速度换算。
     var effectivePaceSecondsPerKm: Int {
         if customPaceSecondsPerKm > 0 { return Int(customPaceSecondsPerKm.rounded()) }
         let mps = RelocViewModel.shared.routeSpeedMps
@@ -260,15 +251,12 @@ extension EngineModeCoordinator {
         return Int((1000.0 / mps).rounded())
     }
 
-    /// 配速文案，如「11:54 分/公里」。
     var paceLabel: String {
         let total = effectivePaceSecondsPerKm
         return String(format: "%d:%02d 分/公里", total / 60, total % 60)
     }
 
-    /// 保存自定义配速并立即生效：外设路线+摇杆、虚拟摇杆/路线（实时读）。
     func applyCustomPace(secondsPerKm: Int) {
-        // 30 秒/公里（33.3 m/s）到 55:33/公里（0.3 m/s），与速度持久化下限对齐。
         let clamped = min(max(secondsPerKm, 30), 3333)
         customPaceSecondsPerKm = Double(clamped)
         let speedMps = 1000.0 / Double(clamped)
@@ -279,12 +267,8 @@ extension EngineModeCoordinator {
         objectWillChange.send()
     }
 
-    /// 回到当前速度档的预设配速。
-    func usePresetPace() {
-        setSpeedPreset(speedPreset)
-    }
+    func usePresetPace() { setSpeedPreset(speedPreset) }
 
-    /// 解析「分:秒」（兼容全角冒号与 11'54" 写法），非法返回 nil。
     static func parsePace(_ text: String) -> Int? {
         let normalized = text
             .replacingOccurrences(of: "：", with: ":")
@@ -300,8 +284,6 @@ extension EngineModeCoordinator {
         return total > 0 ? total : nil
     }
 
-    /// 三引擎事件合并，最新在前。只展示 8 条且各列表按时间追加，
-    /// 取每份末尾 8 条再合并排序，避免每次渲染全量排序 300+ 条。
     var mergedEvents: [ProtocolEvent] {
         (Array(RelocViewModel.shared.events.suffix(8))
             + Array(mitm.events.suffix(8))
@@ -312,10 +294,6 @@ extension EngineModeCoordinator {
 
 struct EngineStatusBadges: View {
     @ObservedObject var coordinator: EngineModeCoordinator
-    // Observe telemetry here only: the accessory badge reads
-    // coreLocation.latest, which the coordinator does not forward, so it
-    // went stale; forwarding it there would re-render the whole page at
-    // 1 Hz instead of just these four capsules.
     @ObservedObject private var coreLocation = RelocViewModel.shared.coreLocation
 
     var body: some View {
@@ -365,7 +343,6 @@ struct SpeedModePicker: View {
                 }
             }
 
-            // 配速行：点开自定义配速弹窗（分:秒）。
             Button {
                 RelocTheme.hapticLight()
                 let total = coordinator.effectivePaceSecondsPerKm
@@ -374,23 +351,19 @@ struct SpeedModePicker: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "gauge.with.dots.needle.33percent")
-                    Text(coordinator.paceLabel)
-                        .monospacedDigit()
+                    Text(coordinator.paceLabel).monospacedDigit()
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(RelocTheme.accent)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("自定义配速，当前\(coordinator.paceLabel)")
         }
         .alert("自定义配速", isPresented: $showPaceAlert) {
             TextField("分:秒", text: $paceText)
                 .keyboardType(.numbersAndPunctuation)
                 .autocorrectionDisabled()
-            Button("使用预设") {
-                coordinator.usePresetPace()
-            }
+            Button("使用预设") { coordinator.usePresetPace() }
             Button("保存") {
                 if let seconds = EngineModeCoordinator.parsePace(paceText) {
                     coordinator.applyCustomPace(secondsPerKm: seconds)
@@ -408,7 +381,6 @@ struct EngineEventList: View {
     @State private var expanded = false
 
     var body: some View {
-        // Collapsed (the common case): skip the merge entirely.
         let events = expanded ? coordinator.mergedEvents : []
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -437,13 +409,10 @@ struct EngineEventList: View {
                     ForEach(Array(events.prefix(8))) { event in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(event.detail.isEmpty ? event.name : "\(event.name) \(event.detail)")
-                                .font(.caption)
-                                .foregroundStyle(event.isError ? RelocTheme.crimson : .primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text(event.timestamp, style: .time)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .font(.caption2)
+                                .foregroundStyle(event.isError ? RelocTheme.crimson : .secondary)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
                         }
                     }
                 }
