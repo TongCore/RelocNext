@@ -54,7 +54,8 @@ final class MitmSessionCoordinator: ObservableObject {
     private var refreshAuthObserver: AnyCancellable?
     private var refreshCountdownTask: Task<Void, Never>?
     private var tunnelStatusObserver: AnyCancellable?
-    private var foregroundObserver: NSObjectProtocol?
+    // Singleton: no deinit cleanup (avoid MainActor deinit isolation errors)
+    private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
 
     init() {
         tunnelStatusObserver = tunnel.$status
@@ -90,12 +91,6 @@ final class MitmSessionCoordinator: ObservableObject {
             Task { @MainActor in
                 self?.reconfirmIfActive(reason: "回到前台")
             }
-        }
-    }
-
-    deinit {
-        if let foregroundObserver {
-            NotificationCenter.default.removeObserver(foregroundObserver)
         }
     }
 
