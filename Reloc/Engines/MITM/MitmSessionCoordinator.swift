@@ -26,9 +26,6 @@ final class MitmSessionCoordinator: ObservableObject {
         didSet {
             guard locationConfirmed != oldValue else { return }
             DiagnosticLog.shared.log("MITM", locationConfirmed ? "系统已采用模拟位置" : "模拟位置确认已清除")
-            if locationConfirmed {
-                LiveActivityManager.shared.start(placeName: selectedName)
-            }
         }
     }
     @Published private(set) var needsLocationRefresh = false
@@ -126,6 +123,7 @@ final class MitmSessionCoordinator: ObservableObject {
             if ok {
                 self.isActive = true
                 self.phase = .active
+                LiveActivityManager.shared.start(placeName: self.selectedName)
                 self.successAlertTitle = "尽量在室内操作。请前往「设置」→「隐私与安全性」→「定位服务」，关闭定位服务，等待 10 秒后重新开启。然后打开地图验证定位是否生效。如果没有效果，可以重启手机后再试。"
                 self.beginMonitoringDelayed()
                 self.appendEvent("MITM 已连接", detail: "目标坐标已下发", isError: false)
