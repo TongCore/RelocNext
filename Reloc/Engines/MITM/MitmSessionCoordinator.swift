@@ -15,6 +15,10 @@ enum MitmSessionPhase: Equatable {
 final class MitmSessionCoordinator: ObservableObject {
     static let shared = MitmSessionCoordinator()
 
+    /// 近距离确认半径；远距离模拟用更大阈值，只要落在目标附近即视为成功。
+    private static let nearConfirmMeters: CLLocationDistance = 1500
+    private static let farConfirmMeters: CLLocationDistance = 80_000
+
     @Published private(set) var phase: MitmSessionPhase = .idle {
         didSet {
             guard phase != oldValue else { return }
@@ -41,6 +45,7 @@ final class MitmSessionCoordinator: ObservableObject {
     let tunnel = MitmTunnelController.shared
 
     private var currentTarget: MitmTarget?
+    private var baselineDistanceToTarget: CLLocationDistance?
     private var watchdogTask: Task<Void, Never>?
     private var restoreWatchdogTask: Task<Void, Never>?
     private var monitorPulseTask: Task<Void, Never>?
@@ -49,6 +54,7 @@ final class MitmSessionCoordinator: ObservableObject {
     private var refreshAuthObserver: AnyCancellable?
     private var refreshCountdownTask: Task<Void, Never>?
     private var tunnelStatusObserver: AnyCancellable?
+    private var foregroundObserver: NSObjectProtocol?
 
     init() {
         tunnelStatusObserver = tunnel.$status
@@ -73,6 +79,22 @@ final class MitmSessionCoordinator: ObservableObject {
                     }
                 }
             }
+
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.reconfirmIfActive(reason: "回到前台")
+            }
+        }
+    }
+
+    deinit {
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
     }
 
     var hasActiveWork: Bool {
@@ -114,6 +136,7 @@ final class MitmSessionCoordinator: ObservableObject {
         selectedName = name
         locationConfirmed = false
         needsLocationRefresh = false
+        baselineDistanceToTarget = nil
         phase = .openingTunnel
         appendEvent("启动 MITM 隧道", detail: "\(proxyTarget.latitude), \(proxyTarget.longitude)", isError: false)
 
@@ -148,10 +171,12 @@ final class MitmSessionCoordinator: ObservableObject {
         }
         locationConfirmed = false
         needsLocationRefresh = false
+        baselineDistanceToTarget = nil
         phase = .active
         appendEvent("更新目标坐标", detail: "\(proxyTarget.latitude), \(proxyTarget.longitude)", isError: false)
         scheduleWatchdog()
         monitor.pulseForAccessoryLock(requestSingleFix: true)
+        reconfirmIfActive(reason: "更新目标")
     }
 
     func stop() {
@@ -170,6 +195,7 @@ final class MitmSessionCoordinator: ObservableObject {
             isActive = false
             locationConfirmed = false
             needsLocationRefresh = false
+            baselineDistanceToTarget = nil
             tunnel.stopIfStartedForSession()
             phase = .idle
             appendEvent("停止 MITM 模拟", detail: "隧道已请求断开", isError: false)
@@ -189,6 +215,7 @@ final class MitmSessionCoordinator: ObservableObject {
         isActive = false
         locationConfirmed = false
         needsLocationRefresh = false
+        baselineDistanceToTarget = nil
         phase = .idle
         if wasRestoring {
             appendEvent("已重置真实定位确认", detail: "可切换模式或重新开始", isError: false)
@@ -205,6 +232,17 @@ final class MitmSessionCoordinator: ObservableObject {
             startAutoRefresh(mode: .restore)
         } else if isActive {
             startAutoRefresh(mode: .lock)
+            reconfirmIfActive(reason: "刷新定位")
+        }
+    }
+
+    /// 回前台 / 刷新 / 更新目标后强制再算一次是否已采用。
+    func reconfirmIfActive(reason: String) {
+        guard isActive, let target = currentTarget else { return }
+        monitor.pulseForAccessoryLock(requestSingleFix: true)
+        evaluateConfirmation(target)
+        if locationConfirmed {
+            DiagnosticLog.shared.log("MITM", "再确认成功（\(reason)）")
         }
     }
 
@@ -242,6 +280,9 @@ final class MitmSessionCoordinator: ObservableObject {
                         message: mode == .lock ? "MITM 定位刷新完成，可返回地图验证" : L10n.tr("pip.finish.restored.message"),
                         headline: mode == .lock ? "定位服务已刷新" : L10n.tr("pip.finish.restored.headline")
                     )
+                    if mode == .lock {
+                        self.reconfirmIfActive(reason: "定位服务已开")
+                    }
                     if mode == .restore {
                         self.finishRestoreMonitoring()
                     }
@@ -256,7 +297,10 @@ final class MitmSessionCoordinator: ObservableObject {
             let deadline = Date().addingTimeInterval(mode == .lock ? 25 : 15)
             while Date() < deadline && !Task.isCancelled {
                 self.monitor.pulseForAccessoryLock(requestSingleFix: true)
-                try? await Task.sleep(for: .seconds(3))
+                if mode == .lock, let target = self.currentTarget {
+                    self.evaluateConfirmation(target)
+                }
+                try? await Task.sleep(for: .seconds(2))
                 if mode == .lock, self.locationConfirmed { break }
                 if mode == .restore, self.realLocationRestored { break }
             }
@@ -304,7 +348,21 @@ final class MitmSessionCoordinator: ObservableObject {
         guard let sample = monitor.freshSample() else { return }
         let expected = CLLocation(latitude: target.latitude, longitude: target.longitude)
         let actual = CLLocation(latitude: sample.latitude, longitude: sample.longitude)
-        locationConfirmed = expected.distance(from: actual) <= 500
+        let distance = expected.distance(from: actual)
+
+        if baselineDistanceToTarget == nil {
+            baselineDistanceToTarget = distance
+        }
+
+        // 近：1.5km 内；远：80km 内（跨城模拟）；或相对起点明显靠近（移动过半且已进入 80km）
+        var matched = distance <= Self.nearConfirmMeters || distance <= Self.farConfirmMeters
+        if let baseline = baselineDistanceToTarget, baseline > Self.nearConfirmMeters {
+            if distance < baseline * 0.5 && distance <= Self.farConfirmMeters {
+                matched = true
+            }
+        }
+
+        locationConfirmed = matched
         if locationConfirmed {
             needsLocationRefresh = false
         }
@@ -314,7 +372,7 @@ final class MitmSessionCoordinator: ObservableObject {
         guard let last = lastTarget, let sample = monitor.freshSample() else { return false }
         let expected = CLLocation(latitude: last.latitude, longitude: last.longitude)
         let actual = CLLocation(latitude: sample.latitude, longitude: sample.longitude)
-        return expected.distance(from: actual) > 500
+        return expected.distance(from: actual) > Self.nearConfirmMeters
     }
 
     private func beginRestoreMonitoring() {

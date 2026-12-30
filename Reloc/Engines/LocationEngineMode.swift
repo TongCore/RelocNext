@@ -220,9 +220,11 @@ extension EngineModeCoordinator {
         case .connecting, .reconnecting: return nil
         }
     }
+    /// true=已采用，nil=运行中（隧道已连待确认），false=未运行
     var mitmBadge: Bool? {
         if mitm.locationConfirmed { return true }
-        return mitm.hasActiveWork ? nil : false
+        if mitm.isActive || mitm.hasActiveWork { return nil }
+        return false
     }
     var tunnelBadge: Bool? {
         if tunnel.isConnected || mitm.tunnel.isConnected { return true }
@@ -303,9 +305,34 @@ struct EngineStatusBadges: View {
         HStack(spacing: 6) {
             badge("外设", coreLocation.latest?.isProducedByAccessory)
             badge("虚拟", coordinator.virtualBadge)
-            badge("MITM", coordinator.mitmBadge)
+            mitmBadgeView
             badge("隧道", coordinator.tunnelBadge)
         }
+    }
+
+    private var mitmBadgeView: some View {
+        let confirmed = coordinator.mitm.locationConfirmed
+        let running = coordinator.mitm.isActive || coordinator.mitm.hasActiveWork
+        let label: String
+        let color: Color
+        if confirmed {
+            label = "MITM true"
+            color = RelocTheme.emerald
+        } else if running {
+            label = "MITM 运行中"
+            color = RelocTheme.accent
+        } else {
+            label = "MITM false"
+            color = RelocTheme.crimson
+        }
+        return Text(label)
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
     }
 
     private func badge(_ title: String, _ value: Bool?) -> some View {
