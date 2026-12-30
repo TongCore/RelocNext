@@ -49,6 +49,7 @@ final class MitmSessionCoordinator: ObservableObject {
     private var watchdogTask: Task<Void, Never>?
     private var restoreWatchdogTask: Task<Void, Never>?
     private var monitorPulseTask: Task<Void, Never>?
+    private var autoNudgeTask: Task<Void, Never>?
     private var restoreNoticeTask: Task<Void, Never>?
     private var monitorStartTask: Task<Void, Never>?
     private var refreshAuthObserver: AnyCancellable?
@@ -68,6 +69,8 @@ final class MitmSessionCoordinator: ObservableObject {
                         self.locationConfirmed = false
                         self.needsLocationRefresh = false
                         self.stopMonitoring()
+                        self.autoNudgeTask?.cancel()
+                        self.autoNudgeTask = nil
                         self.refreshCountdownTask?.cancel()
                         self.refreshAuthObserver?.cancel()
                         self.refreshAuthObserver = nil
@@ -109,7 +112,7 @@ final class MitmSessionCoordinator: ObservableObject {
         case .openingTunnel: return "正在启动 MITM 隧道"
         case .active:
             if locationConfirmed { return "系统已采用模拟位置" }
-            return needsLocationRefresh ? "等待刷新系统定位" : "等待系统采用位置"
+            return needsLocationRefresh ? "等待刷新系统定位" : "正在自动刷新定位"
         case .stopping: return "正在停止"
         case .failed(let reason): return reason
         }
@@ -147,9 +150,11 @@ final class MitmSessionCoordinator: ObservableObject {
                 self.isActive = true
                 self.phase = .active
                 LiveActivityManager.shared.start(placeName: self.selectedName)
-                self.successAlertTitle = "尽量在室内操作。请前往「设置」→「隐私与安全性」→「定位服务」，关闭定位服务，等待 10 秒后重新开启。然后打开地图验证定位是否生效。如果没有效果，可以重启手机后再试。"
+                // 不再一上来就弹「去设置关开定位」；先自动连打系统定位。
+                self.successAlertTitle = nil
                 self.beginMonitoringDelayed()
-                self.appendEvent("MITM 已连接", detail: "目标坐标已下发", isError: false)
+                self.beginAutoLocationNudge()
+                self.appendEvent("MITM 已连接", detail: "目标坐标已下发，正在自动刷新定位", isError: false)
             } else {
                 self.isActive = false
                 self.phase = .failed(self.tunnel.message ?? "无法启动 MITM 本机隧道。")
@@ -165,17 +170,15 @@ final class MitmSessionCoordinator: ObservableObject {
         currentTarget = proxyTarget
         lastTarget = proxyTarget
         selectedName = name
-        tunnel.updateTarget(proxyTarget) { [weak self] in
-            guard let self, self.isActive, self.currentTarget == proxyTarget else { return }
-            self.successAlertTitle = "尽量在室内操作。请前往「设置」→「隐私与安全性」→「定位服务」，关闭定位服务，等待 10 秒后重新开启。然后打开地图验证定位是否生效。如果没有效果，可以重启手机后再试。"
-        }
+        tunnel.updateTarget(proxyTarget) { _ in }
         locationConfirmed = false
         needsLocationRefresh = false
         baselineDistanceToTarget = nil
         phase = .active
+        successAlertTitle = nil
         appendEvent("更新目标坐标", detail: "\(proxyTarget.latitude), \(proxyTarget.longitude)", isError: false)
         scheduleWatchdog()
-        monitor.pulseForAccessoryLock(requestSingleFix: true)
+        beginAutoLocationNudge()
         reconfirmIfActive(reason: "更新目标")
     }
 
@@ -184,6 +187,8 @@ final class MitmSessionCoordinator: ObservableObject {
         refreshCountdownTask = nil
         monitorPulseTask?.cancel()
         monitorPulseTask = nil
+        autoNudgeTask?.cancel()
+        autoNudgeTask = nil
         monitorStartTask?.cancel()
         monitorStartTask = nil
         refreshAuthObserver?.cancel()
@@ -231,7 +236,8 @@ final class MitmSessionCoordinator: ObservableObject {
         if restoringRealLocation || needsRestoreRefresh {
             startAutoRefresh(mode: .restore)
         } else if isActive {
-            startAutoRefresh(mode: .lock)
+            // 点刷新：先自动连打一轮，仍失败再引导手动关开。
+            beginAutoLocationNudge(forceManualGuideAfter: 12)
             reconfirmIfActive(reason: "刷新定位")
         }
     }
@@ -240,6 +246,7 @@ final class MitmSessionCoordinator: ObservableObject {
     func reconfirmIfActive(reason: String) {
         guard isActive, let target = currentTarget else { return }
         monitor.pulseForAccessoryLock(requestSingleFix: true)
+        monitor.requestOneShot()
         evaluateConfirmation(target)
         if locationConfirmed {
             DiagnosticLog.shared.log("MITM", "再确认成功（\(reason)）")
@@ -247,6 +254,42 @@ final class MitmSessionCoordinator: ObservableObject {
     }
 
     private enum RefreshMode { case lock, restore }
+
+    /// 连上后自动反复触发系统定位拉取，尽量不用用户去关开「定位服务」。
+    /// iOS 不允许 App 代关总开关；这里用 stop/start + requestLocation + 精度切换尽量冲刷缓存。
+    private func beginAutoLocationNudge(forceManualGuideAfter seconds: TimeInterval = 28) {
+        autoNudgeTask?.cancel()
+        autoNudgeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.appendEvent("自动刷新定位", detail: "无需先关开定位服务", isError: false)
+            let deadline = Date().addingTimeInterval(seconds)
+            var tick = 0
+            while Date() < deadline && !Task.isCancelled {
+                guard self.isActive, !self.locationConfirmed else { break }
+                tick += 1
+                self.monitor.setBackgroundUpdates(true)
+                if tick == 1 {
+                    self.monitor.requestAndStart()
+                }
+                self.monitor.pulseForAccessoryLock(requestSingleFix: true)
+                self.monitor.requestOneShot()
+                self.monitor.nudgeForAccessoryLock()
+                if let target = self.currentTarget {
+                    self.evaluateConfirmation(target)
+                }
+                if self.locationConfirmed {
+                    self.appendEvent("自动刷新成功", detail: "系统已采用模拟位置", isError: false)
+                    return
+                }
+                try? await Task.sleep(for: .seconds(2.2))
+            }
+            guard self.isActive, !self.locationConfirmed, !Task.isCancelled else { return }
+            self.needsLocationRefresh = true
+            self.appendEvent("自动刷新未完成", detail: "可点刷新定位，或关开一次定位服务", isError: true)
+            // 仍失败时才给出手动引导（文案更短）
+            self.successAlertTitle = "自动刷新未完成。可点「刷新定位」，或到「设置 → 隐私与安全性 → 定位服务」关开一次后再试。"
+        }
+    }
 
     private func startAutoRefresh(mode: RefreshMode) {
         refreshCountdownTask?.cancel()
@@ -297,6 +340,7 @@ final class MitmSessionCoordinator: ObservableObject {
             let deadline = Date().addingTimeInterval(mode == .lock ? 25 : 15)
             while Date() < deadline && !Task.isCancelled {
                 self.monitor.pulseForAccessoryLock(requestSingleFix: true)
+                self.monitor.requestOneShot()
                 if mode == .lock, let target = self.currentTarget {
                     self.evaluateConfirmation(target)
                 }
@@ -311,7 +355,7 @@ final class MitmSessionCoordinator: ObservableObject {
     private func beginMonitoringDelayed() {
         monitorStartTask?.cancel()
         monitorStartTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
+            try? await Task.sleep(for: .milliseconds(800))
             guard let self, self.isActive, !Task.isCancelled else { return }
             self.beginMonitoring()
         }
@@ -328,18 +372,20 @@ final class MitmSessionCoordinator: ObservableObject {
         monitorStartTask = nil
         watchdogTask?.cancel()
         watchdogTask = nil
+        autoNudgeTask?.cancel()
+        autoNudgeTask = nil
         monitor.stop()
     }
 
     private func scheduleWatchdog() {
         watchdogTask?.cancel()
         watchdogTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: .seconds(10))
             guard let self, self.isActive, let target = self.currentTarget else { return }
             self.evaluateConfirmation(target)
+            // 不在这里立刻要求手动关开；交给 autoNudge 超时后再提示
             if !self.locationConfirmed {
-                self.needsLocationRefresh = true
-                self.appendEvent("等待系统采用位置", detail: "未在预期范围内确认目标坐标", isError: true)
+                self.appendEvent("等待系统采用位置", detail: "自动刷新仍在进行", isError: false)
             }
         }
     }
@@ -354,7 +400,6 @@ final class MitmSessionCoordinator: ObservableObject {
             baselineDistanceToTarget = distance
         }
 
-        // 近：1.5km 内；远：80km 内（跨城模拟）；或相对起点明显靠近（移动过半且已进入 80km）
         var matched = distance <= Self.nearConfirmMeters || distance <= Self.farConfirmMeters
         if let baseline = baselineDistanceToTarget, baseline > Self.nearConfirmMeters {
             if distance < baseline * 0.5 && distance <= Self.farConfirmMeters {
@@ -365,6 +410,8 @@ final class MitmSessionCoordinator: ObservableObject {
         locationConfirmed = matched
         if locationConfirmed {
             needsLocationRefresh = false
+            autoNudgeTask?.cancel()
+            autoNudgeTask = nil
         }
     }
 
