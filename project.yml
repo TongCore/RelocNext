@@ -110,7 +110,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.relocnext.ios
         PRODUCT_NAME: Reloc
         TARGETED_DEVICE_FAMILY: "1,2"
-        SWIFT_OBJC_BRIDGING_HEADER: Reloc/Supporting/Reloc-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: Reloc/Core/ObjC/Reloc-Bridging-Header.h
         INFOPLIST_FILE: Reloc/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
