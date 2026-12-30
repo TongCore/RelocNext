@@ -26,6 +26,9 @@ final class MitmSessionCoordinator: ObservableObject {
         didSet {
             guard locationConfirmed != oldValue else { return }
             DiagnosticLog.shared.log("MITM", locationConfirmed ? "系统已采用模拟位置" : "模拟位置确认已清除")
+            if locationConfirmed {
+                LiveActivityManager.shared.start(placeName: selectedName)
+            }
         }
     }
     @Published private(set) var needsLocationRefresh = false
@@ -45,14 +48,12 @@ final class MitmSessionCoordinator: ObservableObject {
     private var restoreWatchdogTask: Task<Void, Never>?
     private var monitorPulseTask: Task<Void, Never>?
     private var restoreNoticeTask: Task<Void, Never>?
+    private var monitorStartTask: Task<Void, Never>?
     private var refreshAuthObserver: AnyCancellable?
     private var refreshCountdownTask: Task<Void, Never>?
     private var tunnelStatusObserver: AnyCancellable?
 
     init() {
-        // External VPN switch disconnects our tunnel: reset the session
-        // instead of staying .active forever (start() would stay blocked
-        // by hasActiveWork until app restart).
         tunnelStatusObserver = tunnel.$status
             .removeDuplicates()
             .sink { [weak self] status in
@@ -77,12 +78,6 @@ final class MitmSessionCoordinator: ObservableObject {
             }
     }
 
-    /// Blocking work only: tunnel opening/running/stopping.
-    /// Restore confirmation after stop is passive background checking and
-    /// must NOT block mode switching or starting again — it used to, and
-    /// when the system fix never moved >500m from the target (or no fresh
-    /// sample arrived) restoringRealLocation stayed true forever, locking
-    /// the mode picker until the app was killed.
     var hasActiveWork: Bool {
         isActive || phase == .openingTunnel || phase == .stopping
     }
@@ -115,7 +110,6 @@ final class MitmSessionCoordinator: ObservableObject {
             return
         }
         cancelRestoreMonitoring()
-        // Kill any PiP guide left over from a previous restore/lock cycle.
         LocationRefreshPresenter.shared.teardown()
         let proxyTarget = makeTarget(for: target)
         currentTarget = proxyTarget
@@ -133,7 +127,7 @@ final class MitmSessionCoordinator: ObservableObject {
                 self.isActive = true
                 self.phase = .active
                 self.successAlertTitle = "尽量在室内操作。请前往「设置」→「隐私与安全性」→「定位服务」，关闭定位服务，等待 10 秒后重新开启。然后打开地图验证定位是否生效。如果没有效果，可以重启手机后再试。"
-                self.beginMonitoring()
+                self.beginMonitoringDelayed()
                 self.appendEvent("MITM 已连接", detail: "目标坐标已下发", isError: false)
             } else {
                 self.isActive = false
@@ -167,10 +161,10 @@ final class MitmSessionCoordinator: ObservableObject {
         refreshCountdownTask = nil
         monitorPulseTask?.cancel()
         monitorPulseTask = nil
+        monitorStartTask?.cancel()
+        monitorStartTask = nil
         refreshAuthObserver?.cancel()
         refreshAuthObserver = nil
-        // Kill residual PiP guide (lock/restore) so it can't linger on
-        // screen after stop; a restore guide is only started on demand.
         LocationRefreshPresenter.shared.teardown()
         if isActive || phase == .openingTunnel {
             phase = .stopping
@@ -190,9 +184,6 @@ final class MitmSessionCoordinator: ObservableObject {
             }
             return
         }
-        // Already stopped / failed / stuck confirming real location:
-        // force-reset everything instead of doing nothing (this was the
-        // dead end that required killing the app).
         let wasRestoring = restoringRealLocation || needsRestoreRefresh
         cancelRestoreMonitoring()
         stopMonitoring()
@@ -222,8 +213,6 @@ final class MitmSessionCoordinator: ObservableObject {
     private enum RefreshMode { case lock, restore }
 
     private func startAutoRefresh(mode: RefreshMode) {
-        // MITM needs no pairing/Bonjour: reuse Reloc's own PiP refresh guide
-        // (RelocNext branding, same 7s countdown as peripheral mode).
         refreshCountdownTask?.cancel()
         refreshAuthObserver?.cancel()
         LocationRefreshPresenter.shared.startLocationRefreshGuide(countdownSeconds: 7, isDistant: false)
@@ -234,7 +223,6 @@ final class MitmSessionCoordinator: ObservableObject {
                 case .denied, .restricted:
                     self.refreshCountdownTask?.cancel()
                     self.refreshCountdownTask = nil
-                    // Presenter-owned deadline countdown (Task.sleep froze in Settings).
                     LocationRefreshPresenter.shared.beginCountdown(
                         seconds: 7,
                         headline: L10n.tr("pip.step2.headline"),
@@ -257,9 +245,6 @@ final class MitmSessionCoordinator: ObservableObject {
                         headline: mode == .lock ? "定位服务已刷新" : L10n.tr("pip.finish.restored.headline")
                     )
                     if mode == .restore {
-                        // Refresh cycle completed: clear restore state even
-                        // if the watchdog already timed out, so the banner
-                        // and flags don't stick around.
                         self.finishRestoreMonitoring()
                     }
                 default:
@@ -280,6 +265,16 @@ final class MitmSessionCoordinator: ObservableObject {
         }
     }
 
+    /// 隧道起来后再延迟开 CL，避免启动瞬间和地图抢主线程。
+    private func beginMonitoringDelayed() {
+        monitorStartTask?.cancel()
+        monitorStartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard let self, self.isActive, !Task.isCancelled else { return }
+            self.beginMonitoring()
+        }
+    }
+
     private func beginMonitoring() {
         monitor.setBackgroundUpdates(true)
         monitor.requestAndStart()
@@ -287,6 +282,8 @@ final class MitmSessionCoordinator: ObservableObject {
     }
 
     private func stopMonitoring() {
+        monitorStartTask?.cancel()
+        monitorStartTask = nil
         watchdogTask?.cancel()
         watchdogTask = nil
         monitor.stop()
@@ -295,7 +292,7 @@ final class MitmSessionCoordinator: ObservableObject {
     private func scheduleWatchdog() {
         watchdogTask?.cancel()
         watchdogTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(6))
+            try? await Task.sleep(for: .seconds(8))
             guard let self, self.isActive, let target = self.currentTarget else { return }
             self.evaluateConfirmation(target)
             if !self.locationConfirmed {
@@ -322,10 +319,6 @@ final class MitmSessionCoordinator: ObservableObject {
         return expected.distance(from: actual) > 500
     }
 
-    /// Passive post-stop check with a hard timeout. Polls once a second
-    /// (the old single check at 5s missed late fixes and then never
-    /// cleared), surfaces the refresh button at 5s, and always resets
-    /// phase/flags by 20s so nothing stays stuck confirming.
     private func beginRestoreMonitoring() {
         restoringRealLocation = true
         needsRestoreRefresh = false
@@ -351,9 +344,6 @@ final class MitmSessionCoordinator: ObservableObject {
                 try? await Task.sleep(for: .seconds(1))
             }
             guard let self, self.restoringRealLocation, !Task.isCancelled else { return }
-            // Timeout: reset to a clean idle state. Keep the refresh
-            // affordance (needsRestoreRefresh) but unblock everything
-            // and kill any residual PiP guide.
             self.restoringRealLocation = false
             self.needsRestoreRefresh = true
             if self.phase == .stopping { self.phase = .idle }
@@ -386,7 +376,7 @@ final class MitmSessionCoordinator: ObservableObject {
     }
 
     private func makeTarget(for target: TargetLocation) -> MitmTarget {
-        return MitmTarget(
+        MitmTarget(
             latitude: target.latitude,
             longitude: target.longitude,
             horizontalAccuracy: 5,
@@ -397,8 +387,7 @@ final class MitmSessionCoordinator: ObservableObject {
 
     private func appendEvent(_ name: String, detail: String, isError: Bool) {
         events.append(ProtocolEvent(name: name, detail: detail, isError: isError))
-        if events.count > 200 { events.removeFirst(events.count - 200) }
-        // 诊断日志只记事件名：detail 里含目标坐标，不进诊断日志。
+        if events.count > 80 { events.removeFirst(events.count - 80) }
         DiagnosticLog.shared.log("MITM", isError ? "⚠️ \(name)" : name)
     }
 
