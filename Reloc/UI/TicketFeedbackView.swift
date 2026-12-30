@@ -335,7 +335,7 @@ struct TicketDetailView: View {
                     .padding(.bottom, 8)
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: replies.count + pending.count) { _ in
+                .onChange(of: replies.count + pending.count) { _, _ in
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
@@ -350,7 +350,7 @@ struct TicketDetailView: View {
         .task { await loadReplies() }
         .refreshable { await loadReplies() }
         .photosPicker(isPresented: $showingPhotoPicker, selection: $photoItem, matching: .images)
-        .onChange(of: photoItem) { item in
+        .onChange(of: photoItem) { _, item in
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
@@ -468,7 +468,8 @@ struct TicketDetailView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if let data = p.imageData, let ui = UIImage(data: data) {
                         Image(uiImage: ui)
-                            .resizable().scaledToFit()
+                            .resizable()
+                            .scaledToFit()
                             .frame(maxWidth: 220)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
@@ -479,158 +480,128 @@ struct TicketDetailView: View {
                 .foregroundStyle(Color.white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(Color.accentColor.opacity(p.failed ? 0.55 : 0.8))
+                .background(Color.accentColor.opacity(p.failed ? 0.55 : 1))
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                if p.failed {
-                    Button("发送失败，点此重试") {
-                        Task { await retry(p) }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                } else {
-                    Text("发送中…")
+                HStack(spacing: 8) {
+                    if p.failed {
+                        Button("重试") {
+                            Task { await retry(p) }
+                        }
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    } else {
+                        ProgressView().controlSize(.mini)
+                        Text("发送中…").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private var inputBar: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            Menu {
-                Button {
-                    Task { await enqueue(text: diagnosticsText(), imageData: nil) }
-                } label: {
-                    Label("附带诊断", systemImage: "stethoscope")
+        VStack(spacing: 0) {
+            Divider()
+            if closed {
+                Text("工单已关闭，无法继续回复")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground))
+            } else {
+                HStack(alignment: .bottom, spacing: 10) {
+                    Menu {
+                        Button {
+                            draft = (draft.isEmpty ? "" : draft + "\n\n") + "【诊断】\n" + (viewModel?.diagnosticSummaryText() ?? "（无）")
+                        } label: { Label("附带诊断", systemImage: "stethoscope") }
+                        Button {
+                            showingPhotoPicker = true
+                        } label: { Label("选图", systemImage: "photo") }
+                        Button {
+                            draft = (draft.isEmpty ? "" : draft + "\n\n") + "【最近错误】\n" + (viewModel?.recentErrorBlock() ?? "（无）")
+                        } label: { Label("附带最近错误", systemImage: "exclamationmark.triangle") }
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                    }
+                    TextField("回复…", text: $draft, axis: .vertical)
+                        .lineLimit(1...5)
+                        .focused($inputFocused)
+                        .padding(10)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    Button {
+                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { return }
+                        draft = ""
+                        Task { await enqueue(text: text, imageData: nil) }
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title)
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                Button {
-                    Task { await enqueue(text: recentErrorsText(), imageData: nil) }
-                } label: {
-                    Label("附带最近错误", systemImage: "exclamationmark.triangle")
-                }
-                Button {
-                    showingPhotoPicker = true
-                } label: {
-                    Label("选图", systemImage: "photo")
-                }
-            } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(closed ? Color.secondary : Color.accentColor)
-            }
-            .disabled(closed)
-
-            TextField(closed ? "工单已关闭" : "回复作者…", text: $draft, axis: .vertical)
-                .lineLimit(1...5)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .focused($inputFocused)
-                .disabled(closed)
-
-            Button {
-                let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                draft = ""
-                inputFocused = false
-                Task { await enqueue(text: text, imageData: nil) }
-            } label: {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(closed ? Color.secondary : Color.accentColor, in: Circle())
-            }
-            .disabled(closed || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(.bar)
-    }
-
-    // MARK: - Diagnostics
-
-    private func sanitized(_ s: String) -> String {
-        // 脱敏坐标类数字: 31.915604 / 118.421899 -> **.******
-        return s.replacingOccurrences(
-            of: #"-?\d{1,3}\.\d{4,}"#,
-            with: "**.******",
-            options: .regularExpression
-        )
-    }
-
-    private func recentErrorLines(limit: Int) -> [String] {
-        guard let vm = viewModel else { return [] }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm:ss"
-        return vm.events.suffix(200)
-            .filter { $0.isError }
-            .suffix(limit)
-            .map { "\(fmt.string(from: $0.timestamp)) \($0.name) \(sanitized($0.detail))" }
-    }
-
-    private func recentErrorsText() -> String {
-        let lines = recentErrorLines(limit: 15)
-        if lines.isEmpty { return "最近错误：无" }
-        return "最近错误：\n```\n" + lines.joined(separator: "\n") + "\n```"
-    }
-
-    private func diagnosticsText() -> String {
-        var lines: [String] = ["诊断信息", TicketDeviceInfo.summary]
-        if let vm = viewModel {
-            lines.append("定位运行：\(vm.snapshot.isRunning ? "是" : "否") · 已确认：\(vm.isAccessoryLocationConfirmed ? "是" : "否") · 已认证：\(vm.snapshot.authenticated ? "是" : "否")")
-            lines.append("MFi 凭证：导入 \(vm.hasImportedMFiCredentials ? "有" : "无") · 包内 \(vm.hasBundledMFiCredentials ? "有" : "无")")
-            if let err = vm.snapshot.lastError, !err.isEmpty {
-                lines.append("最后错误：\(sanitized(err))")
+                .padding(.vertical, 8)
+                .background(Color(.systemBackground))
             }
         }
-        let errors = recentErrorLines(limit: 10)
-        if !errors.isEmpty {
-            lines.append("最近错误：\n```\n" + errors.joined(separator: "\n") + "\n```")
-        }
-        return lines.joined(separator: "\n")
     }
-
-    // MARK: - Sending
 
     private func enqueue(text: String, imageData: Data?) async {
-        guard !closed, !text.isEmpty || imageData != nil else { return }
-        let msg = PendingMessage(text: text, imageData: imageData)
-        pending.append(msg)
-        await attempt(msg)
+        let pendingMsg = PendingMessage(text: text, imageData: imageData)
+        pending.append(pendingMsg)
+        await sendPending(pendingMsg)
     }
 
-    private func retry(_ msg: PendingMessage) async {
-        if let idx = pending.firstIndex(where: { $0.id == msg.id }) {
+    private func retry(_ p: PendingMessage) async {
+        if let idx = pending.firstIndex(where: { $0.id == p.id }) {
             pending[idx].failed = false
         }
-        await attempt(msg)
+        await sendPending(p)
     }
 
-    private func attempt(_ msg: PendingMessage) async {
+    private func sendPending(_ p: PendingMessage) async {
+        struct Resp: Codable {
+            struct DataBox: Codable { var ok: Bool? }
+            var data: DataBox?
+            var ok: Bool?
+        }
+        var req = URLRequest(url: URL(string: "https://xn--1lqq7iexp1vp.com/dy/ticket/user-reply")!)
+        req.httpMethod = "POST"
+        let boundary = "Boundary-\(UUID().uuidString)"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        var body = Data()
+        func append(_ s: String) { body.append(Data(s.utf8)) }
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"id\"\r\n\r\n")
+        append("\(ticket.id.uuidString)\r\n")
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"reply\"\r\n\r\n")
+        append("\(p.text)\r\n")
+        if let imageData = p.imageData {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; name=\"image\"; filename=\"photo.jpg\"\r\n")
+            append("Content-Type: image/jpeg\r\n\r\n")
+            body.append(imageData)
+            append("\r\n")
+        }
+        append("--\(boundary)--\r\n")
+        req.httpBody = body
         do {
-            var payload: [String: Any] = [
-                "id": ticket.id.uuidString,
-                "reply": msg.text,
-            ]
-            if let data = msg.imageData {
-                payload["image_base64"] = data.base64EncodedString()
-            }
-            var req = URLRequest(url: URL(string: "https://xn--1lqq7iexp1vp.com/dy/ticket/user-reply")!)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (_, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await URLSession.shared.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code) else {
-                throw NSError(domain: "ticket", code: code)
+            if (200..<300).contains(code) {
+                pending.removeAll { $0.id == p.id }
+                await loadReplies()
+            } else {
+                if let idx = pending.firstIndex(where: { $0.id == p.id }) {
+                    pending[idx].failed = true
+                }
             }
-            pending.removeAll { $0.id == msg.id }
-            await loadReplies()
+            _ = data
         } catch {
-            if let idx = pending.firstIndex(where: { $0.id == msg.id }) {
+            if let idx = pending.firstIndex(where: { $0.id == p.id }) {
                 pending[idx].failed = true
             }
         }
@@ -640,23 +611,24 @@ struct TicketDetailView: View {
         struct Resp: Codable {
             struct DataBox: Codable {
                 var replies: [TicketReply]
-                var last_read_at: String?
+                var lastReadAt: String?
                 var closed: Bool?
             }
             var data: DataBox
         }
         var comps = URLComponents(string: "https://xn--1lqq7iexp1vp.com/dy/ticket/replies")!
         comps.queryItems = [URLQueryItem(name: "id", value: ticket.id.uuidString)]
-        if let url = comps.url,
-           let (data, _) = try? await URLSession.shared.data(from: url),
-           let resp = try? JSONDecoder().decode(Resp.self, from: data) {
-            replies = resp.data.replies
-            lastReadAt = resp.data.last_read_at ?? ""
-            closed = resp.data.closed ?? false
-            onSeen?(replies.filter { ($0.who ?? "") != "user" }.count)
-        }
+        guard let url = comps.url else { return }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            if let resp = try? JSONDecoder().decode(Resp.self, from: data) {
+                replies = resp.data.replies
+                lastReadAt = resp.data.lastReadAt ?? ""
+                closed = resp.data.closed ?? false
+                let authorCount = replies.filter { !isUserSide($0) }.count
+                onSeen?(authorCount)
+            }
+        } catch {}
         loaded = true
     }
 }
-
-// retry 2232
