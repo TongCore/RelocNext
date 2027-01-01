@@ -640,6 +640,23 @@ struct ConfigurationView: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }.tint(.primary)
+
+                    Button {
+                        RelocTheme.hapticLight()
+                        if let url = URL(string: "https://xn--1lqq7iexp1vp.com/donate/") {
+                            openURL(url)
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Label { Text("作者赞赏页") } icon: {
+                                SettingsIconBadge(systemName: "heart.fill", color: .pink)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.forward")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }.tint(.primary)
                     NavigationLink {
                         UpdateCheckView()
                     } label: {
